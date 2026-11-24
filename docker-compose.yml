@@ -1,0 +1,23 @@
+services:
+  hls-dl:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./downloads:/app/downloads
+      - ./data:/data # база пользователей (режим local)
+    environment:
+      # ── режим входа (переключается отсюда) ─────────────────────────
+      AUTH_MODE: local        # local = своя база + админка «Пользователи»
+      ADMIN_USER: admin       # стартовый админ, создаётся при пустой базе
+      ADMIN_PASS: changeme    # поменяй! дальше пароль правится в админке
+      AUTH_DB_FILE: /data/users.sql
+      # ── вариант 2: вход через Samba AD DC (BagmanovIlnar/home_server) ──
+      # AUTH_MODE: ad
+      # AD_URL: ldap://samba_addc:389     # имя сервиса samba в своей сети
+      # AD_DOMAIN: HOME.ARPA              # realm из krb5-config
+      # ── отладка (обычно выключено) ─────────────────────────────────
+      # HLS_FORCE_HEADLESS: "1"
+      # HLS_DEBUG: "1"
+    restart: unless-stopped
+    init: true # docker-init жнёт зомби-хромы (PID 1 наш сервер, сам не reaper)

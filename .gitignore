@@ -1,0 +1,7 @@
+target
+target-linux
+downloads/*
+!downloads/.gitkeep
+data/*
+!data/.gitkeep
+.DS_Store

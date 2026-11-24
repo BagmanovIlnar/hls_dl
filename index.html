@@ -1,0 +1,951 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HLS → MP4</title>
+<style>
+  body { margin: 0; background: #121212; color: #eee; font: 14px/1.5 system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<hls-downloader></hls-downloader>
+
+<script>
+class HlsDownloader extends HTMLElement {
+  connectedCallback() {
+    if (this.shadowRoot) return;
+    const s = this.attachShadow({ mode: 'open' });
+    s.innerHTML = `
+      <style>
+        :host { display: block; font: 14px/1.5 system-ui, sans-serif; color: #eee; }
+        .app { display: flex; min-height: 100vh; }
+        aside { width: 210px; flex-shrink: 0; background: #181818; border-right: 1px solid #2a2a2a; padding: 16px 10px; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; }
+        aside .brand { font-weight: 600; padding: 0 10px 12px; color: #7b6cff; }
+        aside button { display: block; width: 100%; text-align: left; background: transparent; border: 0; color: #ccc; border-radius: 6px; padding: 9px 12px; font: inherit; cursor: pointer; }
+        aside button:hover { background: #222; }
+        aside button.on { background: #7b6cff; color: #fff; }
+        aside .sub button { margin-left: 14px; width: calc(100% - 14px); color: #999; padding: 7px 12px; }
+        aside .sub button.on { color: #fff; }
+        main { flex: 1; min-width: 0; padding: 20px 24px; box-sizing: border-box; }
+        input, select { background: #1e1e1e; border: 1px solid #444; color: #eee; border-radius: 6px; padding: 8px 10px; font: inherit; }
+        input:focus { outline: 1px solid #7b6cff; }
+        button.act { background: #7b6cff; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font: inherit; cursor: pointer; }
+        button.act:hover { background: #8d7fff; }
+        button.act:disabled { opacity: .4; cursor: default; }
+        button.ghost { background: transparent; border: 1px solid #666; color: #ccc; border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer; }
+        button.ghost:hover { border-color: #999; color: #fff; }
+        .toolbar { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; }
+        .toolbar .spacer { flex: 1; }
+        .hint { color: #666; font-size: 12px; }
+        table { width: 100%; border-collapse: collapse; }
+        th { text-align: left; color: #888; font-weight: 500; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid #2a2a2a; }
+        td { padding: 8px; border-bottom: 1px solid #222; vertical-align: middle; }
+        tr.sel td { background: #232135; }
+        tr { cursor: pointer; }
+        td .url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .bar { width: 160px; height: 8px; background: #1e1e1e; border-radius: 4px; overflow: hidden; }
+        .fill { height: 100%; width: 0; background: #7b6cff; transition: width .3s; }
+        .fill.done { background: #3fb950; }
+        .fill.err { background: #ff7b72; }
+        td.num { font-variant-numeric: tabular-nums; color: #aaa; white-space: nowrap; }
+        .st { white-space: nowrap; }
+        .st.queued { color: #888; } .st.running { color: #7b6cff; } .st.done { color: #3fb950; } .st.error { color: #ff7b72; }
+        .modal { position: fixed; inset: 0; background: rgba(0,0,0,.82); z-index: 100; display: flex; align-items: center; justify-content: center; }
+        .mbox { background: #1b1b1b; border: 1px solid #333; border-radius: 10px; padding: 18px; width: min(560px, 92vw); box-sizing: border-box; display: grid; gap: 10px; text-align: center; }
+        .mbox h4 { margin: 0 0 4px; text-align: left; }
+        .mbox .grid { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: center; text-align: left; }
+        .mfoot { display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px; }
+        .mfoot .st2 { flex: 1; text-align: left; color: #888; font-size: 12px; align-self: center; }
+        .row { display: flex; align-items: center; gap: 10px; }
+        a { color: #7b6cff; }
+        ul.files { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px; }
+        .tile { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 6px 8px; border-radius: 10px; cursor: pointer; text-align: center; position: relative; border: 1px solid transparent; }
+        .tile:hover { background: #1e1e1e; border-color: #2e2e2e; }
+        .tile .ic { font-size: 38px; line-height: 1; }
+        .tile .nm { font-size: 12px; color: #ddd; line-height: 1.3; word-break: break-all; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .tile .sz { color: #777; font-size: 11px; }
+        .tile .acts { display: flex; gap: 4px; opacity: 0; transition: opacity .15s; }
+        .tile:hover .acts { opacity: 1; }
+        .tile .acts button { padding: 2px 8px; font-size: 12px; }
+        .settings { max-width: 420px; display: grid; gap: 12px; }
+        .info .grid { display: grid; grid-template-columns: 90px 1fr; gap: 6px 10px; text-align: left; align-items: start; }
+        .info .grid .k { color: #888; }
+        .info .grid .v { word-break: break-all; }
+        .info a { color: #7b6cff; }
+        .utable { width: 100%; border-collapse: collapse; }
+        .utable th { text-align: left; color: #888; font-weight: 500; padding: 6px 10px; }
+        .utable td { padding: 8px 10px; border-top: 1px solid #262626; }
+        .utable tbody tr { cursor: pointer; }
+        .utable tbody tr:hover { background: #202020; }
+        .utable tbody tr.on { background: #2a2350; }
+        .utable tbody tr.on td:first-child { box-shadow: inset 3px 0 0 #7b6cff; }
+        .login { position: fixed; inset: 0; z-index: 60; background: radial-gradient(1100px 500px at 75% -10%, #2a2350, #0c0c0e 70%); display: flex; align-items: center; justify-content: center; }
+        .login[hidden] { display: none; }
+        .lcard { width: 320px; background: #1c1c1e; border: 1px solid #2e2e33; border-radius: 14px; padding: 28px; display: grid; gap: 12px; box-shadow: 0 24px 70px #000c; }
+        .lcard .lb { font-size: 20px; font-weight: 700; color: #7b6cff; letter-spacing: .5px; }
+        .lcard .lb small { display: block; font-size: 12px; font-weight: 400; color: #777; letter-spacing: 0; }
+        .lcard input { width: 100%; box-sizing: border-box; }
+        .lerr { color: #f85149; font-size: 13px; min-height: 18px; }
+        aside .out { margin-top: auto; position: sticky; bottom: 0; background: #181818; color: #f85149; }
+        .mtitle2 { cursor: move; user-select: none; }
+        .mtree { max-height: 55vh; overflow: auto; text-align: left; min-width: 270px; padding: 2px 10px 6px; }
+        .mtree details { margin-left: 16px; }
+        .mtree > details { margin-left: 0; }
+        .mtree .row { cursor: pointer; padding: 3px 6px; border-radius: 6px; display: block; width: fit-content; }
+        .tile.over { outline: 2px dashed #7b6cff; outline-offset: -2px; }
+        .mtree .row:hover { background: #222; }
+        .mtree .row.sel { background: #2a2a4a; color: #cfc9ff; }
+        .info .srcrow { display: flex; gap: 6px; align-items: center; min-width: 0; }
+        .info .srcrow input { flex: 1; min-width: 60px; padding: 4px 8px; font-size: 13px; }
+        .info .ok3 { color: #3fb950; align-self: center; }
+        .settings label { color: #aaa; }
+        .toast { position: fixed; bottom: 16px; right: 16px; background: #2a2a2a; border: 1px solid #444; border-radius: 8px; padding: 10px 16px; z-index: 200; transition: opacity .4s; }
+        .toast.err { border-color: #ff7b72; color: #ff9b94; }
+        [hidden] { display: none !important; }
+      </style>
+      <div class="app">
+      <aside>
+        <div class="brand">⬇ HLS Downloader</div>
+        <button data-p="svc" class="on" type="button">Сервисы</button>
+        <div class="sub">
+          <button data-p="ph" class="on" type="button">Pornhub</button>
+          <button data-p="yt" type="button">YouTube</button>
+        </div>
+        <button data-p="files" type="button">Загрузки</button>
+        <button data-p="set" type="button">Настройки</button>
+        <button data-p="users" type="button" class="navu" hidden>Пользователи</button>
+        <button class="out" type="button">⏻ Выйти</button>
+      </aside>
+      <main>
+      <section class="pg-ph">
+        <div class="toolbar">
+          <button class="act add" type="button">＋ Добавить</button>
+          <button class="act del" type="button" disabled>🗑 Удалить</button>
+          <span class="spacer"></span>
+          <span class="hint">клик по строке — выбор</span>
+        </div>
+        <table class="queue">
+          <thead><tr><th>ID</th><th>Ссылка</th><th>Качество</th><th>Статус</th><th>Прогресс</th><th>Скорость</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
+      <section class="pg-files" hidden>
+        <div class="toolbar">
+          <span class="crumb" style="color:#aaa; flex:1"></span>
+          <button class="ghost up" type="button">↑ Вверх</button>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <input type="file" class="upl" multiple hidden>
+          <button class="ghost upb" type="button" title="загрузить файлы в текущий каталог">⬆ Загрузить</button>
+          <input class="newdir" type="text" placeholder="имя новой папки" style="flex:1">
+          <button class="act mk" type="button">Создать</button>
+        </div>
+        <ul class="files"></ul>
+        <div class="modal infom" hidden>
+          <div class="mbox info">
+            <h4 class="nm2"></h4>
+            <div class="grid">
+              <span class="k">Формат</span><span class="v fmt2"></span>
+              <span class="k">Размер</span><span class="v sz2"></span>
+              <span class="k">Разрешение</span><span class="v rsl2">…</span>
+              <span class="k">Сервис</span><span class="v svc2">…</span>
+              <span class="k">Ссылка</span><span class="v src2">—</span>
+            </div>
+            <div class="mfoot"><button class="ghost iclose" type="button">Закрыть</button></div>
+          </div>
+        </div>
+        <div class="modal movem" hidden>
+          <div class="mbox mvb">
+            <h4 class="mtitle2">Переместить</h4>
+            <div class="mtree"></div>
+            <div class="mfoot"><button class="ghost mvc" type="button">Отмена</button><button class="act mvo" type="button" disabled>Переместить</button></div>
+          </div>
+        </div>
+        <div class="modal pvm" hidden>
+          <div class="mbox" style="width:min(1100px,94vw)">
+            <video class="pv" controls playsinline style="width:100%;max-height:80vh;background:#000"></video>
+            <button class="ghost mclose" type="button" style="justify-self:center">✕ Закрыть</button>
+          </div>
+        </div>
+      </section>
+      <section class="pg-yt" hidden>
+        <div class="toolbar">
+          <button class="act add2" type="button">＋ Добавить</button>
+          <button class="act del2" type="button" disabled>🗑 Удалить</button>
+          <span class="spacer"></span>
+          <span class="hint">клик по строке — выбор</span>
+        </div>
+        <table class="queue">
+          <thead><tr><th>ID</th><th>Ссылка</th><th>Качество</th><th>Статус</th><th>Прогресс</th><th>Скорость</th></tr></thead>
+          <tbody class="ytbody"></tbody>
+        </table>
+      </section>
+      <section class="pg-users" hidden>
+        <h3 style="margin-top:0">Пользователи</h3>
+        <div class="toolbar">
+          <button class="ghost" data-a="add" type="button">＋ Добавить</button>
+          <button class="ghost" data-a="edit" type="button">✎ Изменить</button>
+          <button class="ghost" data-a="pass" type="button">🔑 Сменить пароль</button>
+          <button class="ghost" data-a="del" type="button">✕ Удалить</button>
+          <span class="hint">клик — выбор, двойной клик — изменить</span>
+        </div>
+        <table class="utable">
+          <thead><tr><th>Логин</th><th>Роль</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
+      <section class="pg-set" hidden>
+        <h3 style="margin-top:0">Настройки</h3>
+        <div class="settings">
+          <label for="par">Одновременных загрузок (потоков)</label>
+          <input class="par" id="par" type="number" min="1" max="8" step="1" style="width:110px">
+          <div><button class="act save" type="button">Сохранить</button> <span class="ok2" style="color:#3fb950"></span></div>
+          <span class="hint">Задачи из очереди стартуют, пока активных меньше этого числа. Диапазон 1–8.</span>
+        </div>
+      </section>
+      </main>
+      </div>
+        <div class="modal addm" hidden>
+          <div class="mbox">
+            <h4 class="atitle">Новая закачка</h4>
+            <div class="grid">
+              <label>Ссылка</label><input class="url" type="url" placeholder="https://…" required>
+              <label>Имя файла</label><input class="name" type="text" placeholder="подставится из ссылки, расширение добавится само">
+              <label>Качество</label><select class="q"><option value="">Авто (лучшее)</option></select>
+              <label>Формат</label><select class="fmt">
+                <option value="">Как есть (mp4/ts)</option>
+                <option value="mp4">MP4</option>
+                <option value="mkv">MKV</option>
+                <option value="ts">TS</option>
+                <option value="mp3">MP3 (только звук)</option>
+              </select>
+              <label>Каталог</label><select class="dir"></select>
+            </div>
+            <div class="mfoot">
+              <span class="st2">Проверка ссылки запускается при вводе</span>
+              <button class="ghost cancel" type="button">Отмена</button>
+              <button class="act ok" type="button">OK</button>
+            </div>
+          </div>
+        </div>
+
+      <div class="modal userm" hidden>
+        <div class="mbox">
+          <h4 class="utitle">Пользователь</h4>
+          <div class="grid">
+            <label class="ul">Логин</label><input class="ulogin" type="text" autocomplete="off">
+            <label class="up">Пароль</label><input class="upass" type="password" autocomplete="new-password" placeholder="не меняется, если пусто">
+            <label class="ua" style="display:flex;gap:8px;align-items:center"><input class="uadmin" type="checkbox"> администратор</label>
+          </div>
+          <div class="row" style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px">
+            <button class="ghost ucancel" type="button">Отмена</button>
+            <button class="act usave" type="button">Сохранить</button>
+          </div>
+        </div>
+      </div>
+      <div class="login" hidden>
+        <div class="lcard">
+          <div class="lb">hls-dl<small>скачивание HLS-видео</small></div>
+          <input class="luser" type="text" placeholder="Логин" autocomplete="username">
+          <input class="lpass" type="password" placeholder="Пароль" autocomplete="current-password">
+          <div class="lerr"></div>
+          <button class="act lgo" type="button">Войти</button>
+        </div>
+      </div>
+      <div class="toast" hidden></div>`;
+
+    const $ = (c) => s.querySelector(c);
+    this.ui = {
+      nav: s.querySelector('aside'), tbody: $('.queue tbody'), ytbody: $('.ytbody'), add2: $('.add2'), del2: $('.del2'),
+      add: $('.add'), del: $('.del'), addm: $('.addm'), aurl: $('.addm .url'), aname: $('.addm .name'), aq: $('.addm .q'),
+      afmt: $('.addm .fmt'), adir: $('.addm .dir'), acancel: $('.addm .cancel'), aok: $('.addm .ok'), ast2: $('.addm .st2'),
+      crumb: $('.crumb'), up: $('.up'), files: $('.files'), newdir: $('.newdir'), mk: $('.mk'), upl: $('.upl'), upb: $('.upb'),
+      pv: $('.pv'), pvm: $('.pvm'), mclose: $('.mclose'),
+      utable: $('.utable tbody'), userm: $('.userm'), utitle: $('.utitle'), ulogin: $('.ulogin'), upass: $('.upass'),
+      uadmin: $('.uadmin'), usave: $('.usave'), ucancel: $('.ucancel'), utb: $('.pg-users .toolbar'), navu: $('.navu'),
+      infom: $('.infom'), iname: $('.infom .nm2'), ifmt: $('.infom .fmt2'), isz: $('.infom .sz2'), irsl: $('.infom .rsl2'), isvc: $('.infom .svc2'), isrc: $('.infom .src2'), iclose: $('.infom .iclose'),
+      movem: $('.movem'), mvbox: $('.movem .mvb'), mvtitle: $('.movem .mtitle2'), mtree: $('.movem .mtree'), mvc: $('.movem .mvc'), mvo: $('.movem .mvo'),
+      par: $('.par'), save: $('.save'), ok2: $('.ok2'),
+      toast: $('.toast'),
+      login: $('.login'), luser: $('.luser'), lpass: $('.lpass'), lgo: $('.lgo'), lerr: $('.lerr'), out: $('.out'),
+    };
+    this.root = s;
+    this.cur = '';
+    this.sel = null;      // выбранная строка грида
+    this.speeds = {};     // id -> {bytes, t} для скорости
+    this.ui.nav.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (b && b.dataset.p) this.page(b.dataset.p);
+    });
+    this.ui.add.addEventListener('click', () => this.openAdd());
+    this.ui.del.addEventListener('click', () => this.delJob());
+    this.ui.aok.addEventListener('click', () => this.addJob());
+    this.ui.acancel.addEventListener('click', () => this.closeAdd());
+    this.ui.aurl.addEventListener('change', () => this.probe());
+    this.ui.aname.addEventListener('input', () => this._nameTouched = true);
+    this.ui.mvc.addEventListener('click', () => this.ui.movem.hidden = true);
+    this.ui.mvo.addEventListener('click', () => this.mvGo());
+    this.dragify(this.ui.movem, this.ui.mvbox, this.ui.mvtitle);
+    this.ui.up.addEventListener('click', () => this.ls(this.cur.split('/').slice(0, -1).join('/')));
+    this.ui.up.title = 'на уровень выше (перетащите файл сюда, чтобы переместить в родительский каталог)';
+    this.dropTo(this.ui.up, this.cur.split('/').slice(0, -1).join('/'));
+    this.ui.mk.addEventListener('click', () => this.mkdir());
+    this.ui.upb.addEventListener('click', () => this.ui.upl.click());
+    this.ui.upl.addEventListener('change', () => this.uploadFiles(this.ui.upl.files));
+    this.ui.newdir.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.mkdir(); });
+    this.ui.mclose.addEventListener('click', () => this.closePreview());
+    this.ui.iclose.addEventListener('click', () => this.ui.infom.hidden = true);
+    this.ui.add2.addEventListener('click', () => this.openAdd());
+    this.ui.del2.addEventListener('click', () => this.delJob2());
+    this.ui.save.addEventListener('click', () => this.saveSettings());
+    this.ui.utb.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (b) this.openUser(b.dataset.a);
+    });
+    this.ui.usave.addEventListener('click', () => this.saveUser());
+    this.ui.ucancel.addEventListener('click', () => { this.ui.userm.hidden = true; });
+    this.ui.upass.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.saveUser(); });
+    this.ui.lgo.addEventListener('click', () => this.login());
+    this.ui.lpass.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.login(); });
+    this.ui.luser.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.ui.lpass.focus(); });
+    this.ui.out.addEventListener('click', async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); });
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (!this.ui.pvm.hidden) this.closePreview();
+      else if (!this.ui.addm.hidden) this.closeAdd();
+      else if (!this.ui.movem.hidden) this.ui.movem.hidden = true;
+      else if (!this.ui.infom.hidden) this.ui.infom.hidden = true;
+      else if (!this.ui.userm.hidden) this.ui.userm.hidden = true;
+    });
+    this.loadSettings();
+    this.checkAuth();
+  }
+
+  page(name, fromPop) {
+    if (name === 'users' && this.ui.navu.hidden) name = 'ph'; // не-админ по прямой ссылке — на главную
+    this._page = name;
+    if (!fromPop) history.pushState({}, '', '/' + name + (name === 'files' && this.cur ? '?dir=' + encodeURIComponent(this.cur) : ''));
+    for (const b of this.ui.nav.querySelectorAll('button')) b.classList.toggle('on', b.dataset.p === name);
+    this.root.querySelector('.pg-ph').hidden = name !== 'ph';
+    this.root.querySelector('.pg-files').hidden = name !== 'files';
+    this.root.querySelector('.pg-set').hidden = name !== 'set';
+    this.root.querySelector('.pg-users').hidden = name !== 'users';
+    this.root.querySelector('.pg-yt').hidden = name !== 'yt';
+    if (name === 'users') this.loadUsers();
+    if (name === 'files') this.ls(this.cur); // зашли — освежаем, вдруг уже что-то скачалось
+  }
+
+  say(msg, err = false) {
+    const t = this.ui.toast;
+    t.textContent = msg;
+    t.classList.toggle('err', err);
+    t.hidden = false;
+    clearTimeout(this._tt);
+    this._tt = setTimeout(() => { t.hidden = true; }, err ? 6000 : 3000);
+  }
+
+  // ---------- очередь Pornhub ----------
+  // вход: сессия жива → приложение; нет → красивое окно логина (Basic остаётся для WebDAV-клиентов)
+  async checkAuth() {
+    let me = null;
+    try { const r = await fetch('/api/me'); if (r.ok) me = await r.json(); } catch {}
+    if (!me) {
+      // окно входа — такая же область с адресом /login; после входа вернём, откуда пришли
+      this._after = location.pathname + location.search;
+      history.replaceState({}, '', '/login');
+      this.ui.login.hidden = false;
+      this.ui.luser.focus();
+      return;
+    }
+    this.startApp(me);
+  }
+
+  startApp(me) {
+    this.tick = setInterval(() => this.poll(), 1500);
+    this.poll();
+    this.loadDirs();
+    if (me.admin && me.mode === 'local') this.ui.navu.hidden = false; // админка видна только админам
+    // History API: адрес = рабочая область (/ph /files?dir=… /set /users), назад/вперёд работают
+    window.addEventListener('popstate', () => this.route());
+    this.route(true);
+  }
+
+  // применяем текущий адрес без записи в историю
+  route(initial) {
+    this._popping = true;
+    const name = (location.pathname.replace(/\/$/, '').split('/')[1] || 'ph') === 'login' ? 'ph' : location.pathname.replace(/\/$/, '').split('/')[1] || 'ph';
+    this.page(name, true);
+    if (name === 'files') {
+      this.ls(new URLSearchParams(location.search).get('dir') || '');
+    } else {
+      this.ls(''); // фон: список освежится к моменту захода в «Загрузки»
+    }
+    this._popping = false;
+    if (initial) history.replaceState({}, '', location.pathname + location.search);
+  }
+
+  async login() {
+    const login = this.ui.luser.value.trim(), password = this.ui.lpass.value;
+    if (!login || !password) { this.ui.lerr.textContent = 'Заполните оба поля'; return; }
+    this.ui.lerr.textContent = '';
+    try {
+      const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password }) });
+      if (r.ok) {
+        const me = await r.json();
+        this.ui.login.hidden = true;
+        history.replaceState({}, '', this._after || '/ph'); // вернуть, откуда пришли
+        this._after = null;
+        this.startApp(me);
+      } else this.ui.lerr.textContent = r.status === 401 ? 'Неверный логин или пароль' : 'Ошибка ' + r.status;
+    } catch { this.ui.lerr.textContent = 'Сеть недоступна'; }
+  }
+
+  async poll() {
+    let jobs;
+    try {
+      const r = await fetch('/api/jobs');
+      jobs = await r.json();
+      if (!Array.isArray(jobs)) return;
+    } catch { return; }
+    this._lastStates = this._lastStates || {};
+    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const stTxt = { queued: 'в очереди', running: 'качается', done: 'готово', error: 'ошибка' };
+    const isYt = (u) => /(^|\.)youtu\.?be/i.test(String(u).split('/')[2] || '');
+    for (const j of jobs) {
+      if (this._lastStates[j.id] === 'running' && j.state === 'done') {
+        this.ls(this.cur); // файл появился — сразу виден в Загрузках, без F5
+        this.loadDirs();
+        this.say('Готово: ' + (j.name || j.url)); // строка уходит из грида, итог — здесь
+      }
+      this._lastStates[j.id] = j.state;
+    }
+    const render = (tb, want, selKey, delBtn) => {
+      tb.textContent = '';
+      for (const j of jobs) {
+        if (isYt(j.url) !== want || j.state === 'done') continue; // скачанное с грида убираем
+        const now = Date.now();
+        const sp = this.speeds[j.id];
+        const speed = sp ? (j.bytes - sp.bytes) / Math.max((now - sp.t) / 1000, .5) : 0;
+        this.speeds[j.id] = { bytes: j.bytes, t: now };
+        const pct = j.total ? Math.min(j.done / j.total * 100, 100) : 0;
+        const tr = document.createElement('tr');
+        tr.dataset.id = j.id;
+        if (this[selKey] === j.id) tr.className = 'sel';
+        const errTail = j.error ? ' — ' + String(j.error).slice(0, 90) : '';
+        tr.innerHTML = `
+          <td class="num">${j.id}</td>
+          <td class="url" title="${esc(j.url)}">${esc(j.url)}</td>
+          <td class="num">${j.quality ? j.quality + 'p' : 'авто'}</td>
+          <td class="st ${j.state}" title="${esc(errTail)}">${stTxt[j.state] || j.state}${errTail}</td>
+          <td><div class="bar"><div class="fill ${j.state === 'done' ? 'done' : j.state === 'error' ? 'err' : ''}" style="width:${pct.toFixed(1)}%"></div></div></td>
+          <td class="num">${j.state === 'running' && speed ? this.fmtBytes(speed) + '/с' : (j.state === 'done' ? this.fmtSize(j.bytes) : '')}</td>`;
+        tr.addEventListener('click', () => { this[selKey] = (this[selKey] === j.id ? null : j.id); delBtn.disabled = this[selKey] === null; this.poll(); });
+        tb.append(tr);
+      }
+      if (this[selKey] !== null && this[selKey] !== undefined && !jobs.some((j) => j.id === this[selKey])) { this[selKey] = null; delBtn.disabled = true; }
+    };
+    render(this.ui.tbody, false, 'sel', this.ui.del);
+    render(this.ui.ytbody, true, 'selYt', this.ui.del2);
+  }
+
+  delJob2() {
+    const keep = this.sel;
+    this.sel = this.selYt; // удаление в гриде YouTube — тот же эндпоинт
+    this.delJob();
+    this.sel = keep;
+  }
+
+  openAdd() {
+    clearTimeout(this._rt); // отменяем незавершённый цикл повторов probe
+    const yt = this._page === 'yt';
+    this.root.querySelector('.atitle').textContent = yt ? 'Новая закачка — YouTube' : 'Новая закачка — Pornhub';
+    this.ui.aurl.placeholder = yt ? 'https://www.youtube.com/watch?v=…' : 'https://rt.pornhub.com/view_video.php?viewkey=…';
+    this.ui.aurl.value = '';
+    this.ui.aq.textContent = '<option value="">Авто (лучшее)</option>';
+    this.ui.afmt.selectedIndex = 0;
+    this.ui.adir.selectedIndex = 0;
+    this.ui.aname.value = '';
+    this.ui.ast2.textContent = '';
+    this._nameTouched = false;
+    this.ui.addm.hidden = false;
+    this.ui.aurl.focus();
+    this.loadDirs();
+  }
+
+  closeAdd() { this.ui.addm.hidden = true; }
+
+  async addJob() {
+    const url = this.ui.aurl.value.trim();
+    if (!url) { this.ui.aurl.focus(); return; }
+    this.ui.aok.disabled = true;
+    try {
+      const res = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url,
+          quality: this.ui.aq.value ? parseInt(this.ui.aq.value, 10) : null,
+          format: this.ui.afmt.value || null,
+          dir: this.ui.adir.value || null,
+          name: this.ui.aname.value.trim() || null,
+        }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      this.ui.aurl.value = '';
+      this.closeAdd();
+      this.poll();
+    } catch (e) {
+      this.say('Не добавилось: ' + e.message, true);
+    } finally {
+      this.ui.aok.disabled = false;
+    }
+  }
+
+  async delJob() {
+    if (this.sel === null) return;
+    const r = await fetch('/api/jobs/' + this.sel, { method: 'DELETE' }).catch(() => null);
+    if (r && r.ok) { this.sel = null; this.ui.del.disabled = true; this.poll(); }
+    else this.say('Не удалилось', true);
+  }
+
+  // базовое имя из ссылки: viewkey или последний кусок пути, без расширения
+  suggestName(url) {
+    try {
+      const u = new URL(url);
+      const vk = u.searchParams.get('viewkey');
+      if (vk) return vk;
+      const yv = u.searchParams.get('v'); // youtube: название подставит probe
+      if (yv) return '';
+      const seg = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+      return decodeURIComponent(seg).replace(/\.[a-z0-9]{2,4}$/i, '').slice(0, 60);
+    } catch { return ''; }
+  }
+
+  // автодетект качеств в модалке добавления
+  async probe() {
+    if (!this.ui.aurl.value || this.ui.addm.hidden) return;
+    const gen = this._pgen = (this._pgen || 0) + 1; // смена ссылки отменяет прошлые повторы
+    this.ui.ast2.textContent = 'Проверка ссылки… (до ~1.5 мин)';
+    try {
+      const res = await fetch('/api/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: this.ui.aurl.value }),
+      });
+      if (!res.ok) throw new Error((await res.text()).slice(0, 120));
+      const j = await res.json();
+      const q = this.ui.aq, cur = q.value;
+      q.textContent = '';
+      const auto = document.createElement('option');
+      auto.value = ''; auto.textContent = 'Авто (лучшее)';
+      q.append(auto);
+      for (const h of j.qualities) {
+        const o = document.createElement('option');
+        o.value = h; o.textContent = h + 'p';
+        q.append(o);
+      }
+      if ([...q.options].some((o) => o.value === cur)) q.value = cur;
+      if (!this._nameTouched) this.ui.aname.value = j.title || this.suggestName(this.ui.aurl.value);
+      this.ui.ast2.textContent = j.qualities.length ? `Найдено: ${j.qualities.join('p, ')}p` : `Контейнер ${j.source}`;
+    } catch (e) {
+      // не определилось (лимит сайта, флейк браузера) — циклично пробуем снова, пока модалка открыта
+      if (gen !== this._pgen || this.ui.addm.hidden) return;
+      this.ui.ast2.textContent = 'Не определилось (' + String(e.message).slice(0, 80) + ') — повтор через 5с';
+      this._rt = setTimeout(() => { if (gen === this._pgen && !this.ui.addm.hidden) this.probe(); }, 5000);
+    }
+  }
+
+  // ---------- загрузки (файлы) ----------
+  davUrl(p) { return '/dav/' + p.split('/').filter(Boolean).map(encodeURIComponent).join('/'); }
+  fmtSize(n) {
+    if (!n) return '';
+    const u = ['Б', 'КБ', 'МБ', 'ГБ'];
+    let i = 0;
+    while (n >= 1024 && i < 3) { n /= 1024; i++; }
+    return (i ? n.toFixed(1) : n) + ' ' + u[i];
+  }
+  fmtBytes(b) { return this.fmtSize(b); }
+
+  async ls(path = '') {
+    const dirChanged = path !== this.cur;
+    const res = await fetch('/api/files?path=' + encodeURIComponent(path));
+    const j = await res.json();
+    if (!res.ok) { this.say('Не открылось: ' + JSON.stringify(j), true); return; }
+    this.cur = j.path || '';
+    if (dirChanged && this._page === 'files' && !this._popping) history.pushState({}, '', '/files' + (this.cur ? '?dir=' + encodeURIComponent(this.cur) : ''));
+    this.ui.crumb.textContent = 'downloads/' + this.cur;
+    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    this.ui.files.textContent = '';
+    const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
+    for (const e of j.entries) {
+      const li = document.createElement('li');
+      const child = (this.cur ? this.cur + '/' : '') + e.name;
+      if (e.dir) {
+        li.className = 'tile';
+        li.title = e.name;
+        li.innerHTML = `<span class="ic">📁</span><span class="nm">${esc(e.name)}</span>
+          <span class="acts"><button class="ghost mv2" title="переместить">✂</button><button class="ghost rm" title="удалить">✕</button></span>`;
+        li.onclick = () => this.ls(child);
+        this.dragTile(li, child);
+        this.dropTo(li, child);
+        li.querySelector('.mv2').onclick = (ev) => { ev.stopPropagation(); this.mv(child); };
+        li.querySelector('.rm').onclick = (ev) => { ev.stopPropagation(); this.rm(child, true); };
+      } else {
+        li.className = 'tile';
+        li.title = e.name;
+        li.innerHTML = `<span class="ic">${icon(e.name)}</span><span class="nm">${esc(e.name)}</span><span class="sz">${this.fmtSize(e.size)}</span>
+          <span class="acts">
+            <a href="${this.davUrl(child)}" download title="скачать" style="text-decoration:none;align-self:center">⬇</a>
+            <button class="ghost pv2" title="просмотр">▶</button>
+            <button class="ghost nfo" title="информация">ℹ</button>
+            <button class="ghost mv2" title="переместить">✂</button>
+            <button class="ghost rm" title="удалить">✕</button>
+          </span>`;
+        li.onclick = () => li.querySelector('.pv2').click();
+        this.dragTile(li, child);
+        li.querySelector('.pv2').onclick = (ev) => {
+          ev.stopPropagation();
+          // ts/mkv браузер не играет — через ремукс-кэш в fMP4 (Range/перемотка)
+          this.ui.pv.src = /\.(ts|mkv)$/i.test(e.name) ? '/api/preview?path=' + encodeURIComponent(child) : this.davUrl(child);
+          this.ui.pvm.hidden = false;
+          this.ui.pv.play().catch(() => {});
+        };
+        li.querySelector('.nfo').onclick = (ev) => { ev.stopPropagation(); this.showInfo(e, child); };
+        li.querySelector('.mv2').onclick = (ev) => { ev.stopPropagation(); this.mv(child); };
+        li.querySelector('.rm').onclick = (ev) => { ev.stopPropagation(); this.rm(child, false); };
+      }
+      this.ui.files.append(li);
+    }
+  }
+
+  // информация о файле: формат, размер, ссылка-источник (открывается в новой вкладке)
+  // скачанное до появления журнала — ссылку можно вписать руками (✎)
+  async showInfo(e, child) {
+    this._infoPath = child;
+    this.ui.iname.textContent = e.name;
+    this.ui.ifmt.textContent = (e.name.split('.').pop() || '?').toUpperCase();
+    this.ui.isz.textContent = this.fmtSize(e.size);
+    this.ui.isrc.textContent = '…';
+    this.ui.irsl.textContent = '…';
+    this.ui.isvc.textContent = '…';
+    this.ui.infom.hidden = false;
+    let url = '', res = '';
+    try {
+      const d = await (await fetch('/api/source?path=' + encodeURIComponent(child))).json();
+      url = d.url || ''; res = d.res || '';
+    } catch {}
+    this.ui.irsl.textContent = res || '—'; // mp3 и прочий звук — без видеопотока
+    this.ui.isvc.textContent = this.svcOf(url);
+    this.renderSrc(url);
+  }
+
+  // сервис — по хосту ссылки-источника из журнала
+  svcOf(url) {
+    try {
+      const h = new URL(url).hostname.replace(/^www\.|^m\./, '');
+      if (/(^|\.)youtube\.com$|^youtu\.be$/.test(h)) return 'YouTube';
+      if (/(^|\.)pornhub\.com$/.test(h)) return 'Pornhub';
+      return h || '—';
+    } catch { return '—'; }
+  }
+
+  renderSrc(url) {
+    const box = this.ui.isrc;
+    box.textContent = '';
+    const row = document.createElement('div');
+    row.className = 'srcrow';
+    if (url) {
+      const a = document.createElement('a');
+      a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = url; a.title = 'открыть сайт в новой вкладке';
+      const ed = document.createElement('button');
+      ed.className = 'ghost'; ed.textContent = '✎'; ed.title = 'изменить ссылку';
+      ed.onclick = () => this.renderSrc('');
+      row.append(a, ed);
+    } else {
+      const inp = document.createElement('input');
+      inp.type = 'url'; inp.placeholder = 'вставьте ссылку на страницу видео'; inp.value = '';
+      const ok = document.createElement('button');
+      ok.className = 'act'; ok.textContent = 'Сохранить';
+      ok.onclick = async () => {
+        const v = inp.value.trim();
+        if (!v) return;
+        const r = await fetch('/api/source', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: this._infoPath, url: v }) });
+        if (r.ok) this.renderSrc(v); else this.say('Не сохранилось', true);
+      };
+      row.append(inp, ok);
+    }
+    box.append(row);
+  }
+
+  // ── пользователи (local-режим) ──
+  async api(url, opts = {}, raw = false) {
+    const r = await fetch(url, opts);
+    if (!r.ok) { this.say('Ошибка: ' + (await r.text()).slice(0, 120), true); throw new Error(r.status); }
+    return r.status === 204 ? (raw ? {} : null) : r.json();
+  }
+
+  async loadUsers() {
+    const list = await this.api('/api/admin/users');
+    if (!Array.isArray(list)) return;
+    if (!list.some((u) => u.login === this._usel)) this._usel = null; // выбранного не стало
+    this.ui.utable.textContent = '';
+    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    for (const u of list) {
+      const tr = document.createElement('tr');
+      if (u.login === this._usel) tr.className = 'on';
+      tr.innerHTML = `<td>${esc(u.login)}</td><td>${u.admin ? 'администратор' : 'пользователь'}</td>`;
+      tr.onclick = () => { this._usel = u.login; this.loadUsers(); };
+      tr.ondblclick = () => this.openUser('edit');
+      this.ui.utable.append(tr);
+    }
+  }
+
+  // одна модалка на add/edit/pass/del
+  openUser(mode) {
+    if (mode !== 'add' && !this._usel) { this.say('Сначала выберите строку', true); return; }
+    this._umode = mode;
+    const m = this.ui.userm.style, u = this.ui;
+    const titles = { add: 'Новый пользователь', edit: 'Изменение: ' + this._usel, pass: 'Смена пароля: ' + this._usel, del: 'Удаление: ' + this._usel };
+    u.utitle.textContent = titles[mode];
+    const full = mode === 'add' || mode === 'edit'; // логин и роль
+    u.ulogin.parentElement.style.display = u.ulogin.value = '';
+    u.upass.parentElement.style.display = u.upass.value = '';
+    u.uadmin.parentElement.style.display = '';
+    u.uadmin.checked = false;
+    u.upass.placeholder = 'не меняется, если пусто';
+    u.usave.textContent = 'Сохранить';
+    if (mode === 'add') { u.ulogin.disabled = false; u.upass.placeholder = ''; this._focus = u.ulogin; }
+    if (mode === 'edit') { u.ulogin.disabled = false; u.ulogin.value = this._usel; const r = [...this.ui.utable.rows].find((x) => x.className === 'on'); u.uadmin.checked = r && r.cells[1].textContent === 'администратор'; this._focus = u.ulogin; }
+    if (mode === 'pass') { u.ulogin.parentElement.style.display = 'none'; u.uadmin.parentElement.style.display = 'none'; u.upass.placeholder = 'новый пароль'; this._focus = u.upass; }
+    if (mode === 'del') { u.ulogin.parentElement.style.display = 'none'; u.upass.parentElement.style.display = 'none'; u.uadmin.parentElement.style.display = 'none'; u.usave.textContent = 'Удалить'; }
+    void m; void full;
+    this.ui.userm.hidden = false;
+    if (this._focus) this._focus.focus();
+  }
+
+  async saveUser() {
+    const mode = this._umode, enc = encodeURIComponent(this._usel), H = { 'Content-Type': 'application/json' };
+    try {
+      if (mode === 'add' || mode === 'edit') {
+        const login = this.ui.ulogin.value.trim(), password = this.ui.upass.value;
+        if (!login) { this.say('Логин не пустой', true); return; }
+        if (mode === 'add') {
+          if (!password) { this.say('Пароль не пустой', true); return; }
+          await this.api('/api/admin/users', { method: 'POST', headers: H, body: JSON.stringify({ login, password, admin: this.ui.uadmin.checked }) });
+          this._usel = login;
+        } else {
+          const body = { login, admin: this.ui.uadmin.checked };
+          if (password) body.password = password; // пусто = не менять
+          await this.api('/api/admin/users/' + enc, { method: 'PATCH', headers: H, body: JSON.stringify(body) });
+          this._usel = login;
+        }
+        this.say('Сохранено');
+      } else if (mode === 'pass') {
+        const password = this.ui.upass.value;
+        if (!password) { this.say('Пароль не пустой', true); return; }
+        await this.api('/api/admin/users/' + enc, { method: 'PATCH', headers: H, body: JSON.stringify({ password }) });
+        this.say('Пароль обновлён');
+      } else if (mode === 'del') {
+        await this.api('/api/admin/users/' + enc, { method: 'DELETE' });
+        this._usel = null;
+        this.say('Удалён');
+      }
+    } catch { return; } // api уже показал ошибку
+    this.ui.userm.hidden = true;
+    this.loadUsers(); // после закрытия грид обновляется
+  }
+
+  closePreview() {
+    this.ui.pv.pause();
+    this.ui.pv.removeAttribute('src');
+    this.ui.pv.load(); // отпускаем соединение
+    this.ui.pvm.hidden = true;
+  }
+
+  // загрузка выбранных файлов в текущий каталог (последовательно, без прогресс-бара — LAN)
+  async uploadFiles(files) {
+    if (!files || !files.length) return;
+    let n = 0;
+    for (const f of files) {
+      n++;
+      this.say(`Загрузка ${n}/${files.length}: ${f.name}`);
+      const to = (this.cur ? this.cur + '/' : '') + f.name;
+      const r = await fetch('/api/upload?path=' + encodeURIComponent(to), { method: 'POST', body: f });
+      if (!r.ok) { this.say('Загрузка: ' + await r.text(), true); break; }
+    }
+    this.say(`Загружено файлов: ${n}`);
+    this.ui.upl.value = '';
+    this.ls(this.cur);
+    this.loadDirs();
+  }
+
+  async mkdir() {
+    const name = this.ui.newdir.value.trim();
+    if (!name) return;
+    const res = await fetch('/api/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: (this.cur ? this.cur + '/' : '') + name }) });
+    if (!res.ok) { this.say('Папка: ' + await res.text(), true); return; }
+    this.ui.newdir.value = '';
+    this.ls(this.cur);
+    this.loadDirs();
+  }
+
+  // перемещение внутри downloads: окно с деревом папок, цель выбирается кликом
+  async mv(path) {
+    this._mvFrom = path;
+    this._mvTo = null;
+    this.ui.mvtitle.textContent = 'Переместить «' + path.split('/').pop() + '»';
+    this.ui.mvbox.style.cssText = ''; // после прошлого перетаскивания — снова по центру
+    this.ui.mvo.disabled = true;
+    this.ui.mtree.textContent = '…';
+    this.ui.movem.hidden = false;
+    // дерево — обходом /api/files (тот же, что у селекта «Каталог»)
+    const build = async (p) => {
+      const kids = [];
+      const res = await fetch('/api/files?path=' + encodeURIComponent(p));
+      if (res.ok) {
+        const j = await res.json();
+        for (const e of j.entries.filter((e) => e.dir).sort((a, b) => a.name.localeCompare(b.name))) {
+          kids.push(await build((p ? p + '/' : '') + e.name));
+        }
+      }
+      return { name: p ? p.split('/').pop() : 'downloads', path: p, kids };
+    };
+    const tree = await build('');
+    const box = this.ui.mtree;
+    box.textContent = '';
+    const render = (n) => {
+      const row = document.createElement('span');
+      row.className = 'row'; row.dataset.p = n.path;
+      row.textContent = (n.path ? '📁 ' : '📂 ') + n.name;
+      row.title = n.path || 'корень';
+      row.onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.pickTree(n.path); };
+      if (!n.kids.length) return row;
+      const d = document.createElement('details'); d.open = true; // папок немного — все раскрыты
+      const sm = document.createElement('summary'); sm.append(row);
+      d.append(sm, ...n.kids.map(render));
+      return d;
+    };
+    box.append(render(tree));
+  }
+
+  pickTree(path) {
+    this._mvTo = path;
+    this.ui.mvo.disabled = false;
+    this.ui.mtree.querySelectorAll('.row').forEach((r) => r.classList.toggle('sel', r.dataset.p === path));
+  }
+
+  async mvGo() {
+    const name = this._mvFrom.split('/').pop();
+    const to = (this._mvTo ? this._mvTo + '/' : '') + name;
+    const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from: this._mvFrom, to }) });
+    if (!r.ok) { this.say('Перемещение: ' + await r.text(), true); return; }
+    this.ui.movem.hidden = true;
+    this.ls(this.cur);
+    this.loadDirs();
+  }
+
+  // drag-n-drop: плитку (файл/каталог) тащим мышью на папку или на ⬆
+  dragTile(li, path) {
+    li.draggable = true;
+    li.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('text/plain', path);
+      e.dataTransfer.effectAllowed = 'move';
+      li.style.opacity = '0.4';
+    });
+    li.addEventListener('dragend', () => li.style.opacity = '');
+  }
+
+  dropTo(el, dir) {
+    el.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; el.classList.add('over'); });
+    el.addEventListener('dragleave', () => el.classList.remove('over'));
+    el.addEventListener('drop', async (e) => {
+      e.preventDefault(); e.stopPropagation();
+      el.classList.remove('over');
+      const from = e.dataTransfer.getData('text/plain');
+      const name = from.split('/').pop();
+      const to = (dir ? dir + '/' : '') + name;
+      if (!from || to === from) return;
+      const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to }) });
+      if (!r.ok) { this.say('Перемещение: ' + await r.text(), true); return; }
+      this.ls(this.cur);
+      this.loadDirs();
+    });
+  }
+
+  // перетаскивание модалки мышью за заголовок
+  dragify(modal, box, handle) {
+    let sx = 0, sy = 0, ox = 0, oy = 0, on = false;
+    handle.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button, input, a, summary > .row')) return;
+      on = true; sx = e.clientX; sy = e.clientY;
+      const r = box.getBoundingClientRect();
+      ox = r.left; oy = r.top;
+      box.style.position = 'fixed'; box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.margin = '0';
+      e.preventDefault();
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!on || modal.hidden) return;
+      box.style.left = ox + e.clientX - sx + 'px';
+      box.style.top = oy + e.clientY - sy + 'px';
+    });
+    window.addEventListener('mouseup', () => on = false);
+  }
+
+  async rm(path, isDir) {
+    if (!confirm((isDir ? 'Удалить папку со всем содержимым: ' : 'Удалить файл: ') + path + '?')) return;
+    const res = await fetch('/api/files', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+    if (!res.ok) { this.say('Удаление: ' + await res.text(), true); return; }
+    this.ls(this.cur);
+    this.loadDirs();
+  }
+
+  // каталоги для селекта «куда скачать» (глубина ≤3)
+  async loadDirs() {
+    const dirs = [];
+    const walk = async (p, d) => {
+      if (d > 3) return;
+      const res = await fetch('/api/files?path=' + encodeURIComponent(p));
+      if (!res.ok) return;
+      const j = await res.json();
+      for (const e of j.entries.filter((e) => e.dir)) {
+        const c = (p ? p + '/' : '') + e.name;
+        dirs.push(c);
+        await walk(c, d + 1);
+      }
+    };
+    await walk('', 0);
+    const cur = this.ui.adir.value;
+    this.ui.adir.textContent = '';
+    const root = document.createElement('option');
+    root.value = ''; root.textContent = 'downloads/ (корень)';
+    this.ui.adir.append(root);
+    for (const d of dirs) {
+      const o = document.createElement('option');
+      o.value = d; o.textContent = d;
+      this.ui.adir.append(o);
+    }
+    if ([...this.ui.adir.options].some((o) => o.value === cur)) this.ui.adir.value = cur;
+  }
+
+  // ---------- настройки ----------
+  async loadSettings() {
+    try {
+      const j = await (await fetch('/api/settings')).json();
+      this.ui.par.value = j.parallel;
+    } catch { this.ui.par.value = 2; }
+  }
+
+  async saveSettings() {
+    const n = parseInt(this.ui.par.value, 10);
+    if (!(n >= 1 && n <= 8)) { this.say('Потоки: число от 1 до 8', true); return; }
+    const res = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ parallel: n }) });
+    if (!res.ok) { this.say('Не сохранилось', true); return; }
+    this.ui.ok2.textContent = '✓ сохранено';
+    setTimeout(() => this.ui.ok2.textContent = '', 2500);
+  }
+}
+customElements.define('hls-downloader', HlsDownloader);
+</script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+[package]
+name = "hls-dl"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime"] }
+argon2 = "0.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+sha2 = "0.10"
+ldap3 = { version = "0.12.1", default-features = false, features = ["sync"] }
