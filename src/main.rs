@@ -288,11 +288,16 @@ impl Auth {
         }
         match self.mode {
             AuthMode::Local => {
-                let users = self.users.lock().unwrap();
-                users
-                    .iter()
-                    .find(|u| u.login == login && verify_pass(&u.hash, pass))
-                    .map(|u| UserCtx { login: u.login.clone(), admin: u.admin })
+                // кандидатов клонируем и замок отпускаем ДО argon2 — проверка ~100мс,
+                // под замком она бы выстраивала очередь из всех параллельных входов и WebDAV-Basic
+                let cands: Vec<_> = {
+                    let users = self.users.lock().unwrap();
+                    users.iter().filter(|u| u.login == login).map(|u| (u.login.clone(), u.hash.clone(), u.admin)).collect()
+                };
+                cands
+                    .into_iter()
+                    .find(|(_, hash, _)| verify_pass(hash, pass))
+                    .map(|(l, _, admin)| UserCtx { login: l, admin })
             }
             AuthMode::Ad => {
                 use sha2::{Digest, Sha256};
