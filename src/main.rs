@@ -97,10 +97,11 @@ struct SetSource {
     url: String,
 }
 
-async fn source_set(State(app): State<App>, Json(req): Json<SetSource>) -> Response {
+async fn source_set(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(req): Json<SetSource>) -> Response {
     match safe_rel(&req.path) {
         Ok(rel) => {
             let f = rel.to_string_lossy().to_string();
+            if let Some(r) = scope_err(&ctx, &rel) { return r; }
             if !app.out.join(&rel).is_file() {
                 return (StatusCode::NOT_FOUND, "нет такого файла").into_response();
             }
@@ -121,10 +122,11 @@ fn res_label(h: u64) -> String {
     "4320p".into()
 }
 
-async fn source_info(State(app): State<App>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+async fn source_info(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let Ok(rel) = safe_rel(q.get("path").map(String::as_str).unwrap_or("")) else {
         return (StatusCode::BAD_REQUEST, "bad path").into_response();
     };
+    if let Some(r) = scope_err(&ctx, &rel) { return r; }
     let target = rel.to_string_lossy().to_string();
     let url = app
         .db
@@ -382,6 +384,9 @@ async fn auth_mw(State(app): State<App>, mut req: axum::extract::Request, next: 
 async fn login(State(app): State<App>, Json(req): Json<NewUser>) -> Response {
     match app.auth.check(&req.login, &req.password).await {
         Some(ctx) => {
+            if !ctx.admin {
+                let _ = tokio::fs::create_dir_all(app.out.join(&ctx.login)).await; // персональный каталог
+            }
             let sid = new_sid();
             // подрезаем просроченные, пока держим замок
             app.auth.sessions.lock().unwrap().retain(|_, (_, at)| at.elapsed() < SESSION_TTL);
@@ -402,6 +407,11 @@ async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Respo
         app.auth.sessions.lock().unwrap().remove(&sid);
     }
     (StatusCode::NO_CONTENT, [("Set-Cookie", "sid=; Path=/; HttpOnly; Max-Age=0")]).into_response()
+}
+
+// изоляция: не-админ заперт в downloads/<свой логин>/ (starts_with у Path — по компонентам, "admin2" не пройдёт за "admin")
+fn scope_err(ctx: &UserCtx, rel: &Path) -> Option<Response> {
+    (!ctx.admin && !rel.starts_with(Path::new(&ctx.login))).then(|| (StatusCode::FORBIDDEN, "чужой каталог").into_response())
 }
 
 async fn me(Extension(ctx): Extension<UserCtx>) -> Response {
@@ -1410,7 +1420,19 @@ async fn index() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], include_str!("../index.html")).into_response()
 }
 
-async fn new_job(State(app): State<App>, Json(req): Json<NewJob>) -> Response {
+async fn new_job(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(mut req): Json<NewJob>) -> Response {
+    // не-админ качает в свой каталог (явный dir тоже должен быть внутри него)
+    if !ctx.admin {
+        match req.dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            None => req.dir = Some(ctx.login.clone()),
+            Some(d) => match safe_rel(d) {
+                Ok(rel) => {
+                    if let Some(r) = scope_err(&ctx, &rel) { return r; }
+                }
+                Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+            },
+        }
+    }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let job = Arc::new(Job {
         done: AtomicU64::new(0),
@@ -1690,11 +1712,12 @@ fn prop_xml(rel: &Path, full: &Path) -> String {
 
 // просмотр .ts/.mkv: браузер их не играет — ремуксим в fMP4 потоком, без перекодирования
 // ponytail: seek по непрогруженному — не работает (нет Range поверх пайпа); для этого есть mp4-конвертация
-async fn preview(State(app): State<App>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+async fn preview(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
     let rel = match safe_rel(q.get("path").map(String::as_str).unwrap_or("")) {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    if let Some(r) = scope_err(&ctx, &rel) { return r; }
     let full = app.out.join(&rel);
     if !full.is_file() {
         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -1736,10 +1759,12 @@ async fn preview(State(app): State<App>, axum::extract::Query(q): axum::extract:
 // ponytail: минимальный WebDAV class 1/2 без LOCK — Finder/rclone/kde тянут
 async fn dav(State(app): State<App>, req: axum::http::Request<Body>) -> Response {
     let method = req.method().clone();
+    let ctx = req.extensions().get::<UserCtx>().cloned();
     let rel = match safe_rel(&pdecode(req.uri().path().trim_start_matches("/dav"))) {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    if let Some(r) = ctx.as_ref().and_then(|c| scope_err(c, &rel)) { return r; }
     let full = app.out.join(&rel);
     match method.as_str() {
         "OPTIONS" => Response::builder()
@@ -1877,11 +1902,12 @@ struct PathReq {
     path: String,
 }
 
-async fn list_files(State(app): State<App>, Query(q): Query<PathReq>) -> Response {
+async fn list_files(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Query(q): Query<PathReq>) -> Response {
     let rel = match safe_rel(&q.path) {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
+    if let Some(r) = scope_err(&ctx, &rel) { return r; }
     let mut entries: Vec<serde_json::Value> = Vec::new();
     // ponytail: sync fs в async — папка маленькая, не заслуживает spawn_blocking
     match std::fs::read_dir(app.out.join(&rel)) {
@@ -1908,22 +1934,26 @@ async fn list_files(State(app): State<App>, Query(q): Query<PathReq>) -> Respons
     Json(json!({ "path": rel.to_string_lossy(), "entries": entries })).into_response()
 }
 
-async fn mkdir(State(app): State<App>, Json(p): Json<PathReq>) -> Response {
+async fn mkdir(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(p): Json<PathReq>) -> Response {
     // safe_rel уже режет ../\ и   — вложенность («сериалы/сезон 1») безопасна
     match safe_rel(&p.path) {
-        Ok(rel) => match tokio::fs::create_dir_all(app.out.join(rel)).await {
-            Ok(_) => StatusCode::CREATED.into_response(),
-            Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        Ok(rel) => match scope_err(&ctx, &rel) {
+            Some(r) => r,
+            None => match tokio::fs::create_dir_all(app.out.join(rel)).await {
+                Ok(_) => StatusCode::CREATED.into_response(),
+                Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+            },
         },
         Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
 
 // загрузка файла в downloads: тело запроса пишем потоком на диск (без буферизации в RAM)
-async fn upload(State(app): State<App>, Query(q): Query<PathReq>, body: axum::body::Body) -> Response {
+async fn upload(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Query(q): Query<PathReq>, body: axum::body::Body) -> Response {
     let Ok(rel) = safe_rel(&q.path) else {
         return (StatusCode::BAD_REQUEST, "bad path").into_response();
     };
+    if let Some(r) = scope_err(&ctx, &rel) { return r; }
     let dst = app.out.join(&rel);
     if let Some(par) = dst.parent() {
         if let Err(e) = tokio::fs::create_dir_all(par).await {
@@ -1955,10 +1985,11 @@ async fn upload(State(app): State<App>, Query(q): Query<PathReq>, body: axum::bo
 }
 
 // перемещение файла/каталога внутри downloads: rename + перенос записи журнала источников
-async fn mv(State(app): State<App>, Json(p): Json<MoveReq>) -> Response {
+async fn mv(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(p): Json<MoveReq>) -> Response {
     let (Ok(from), Ok(to)) = (safe_rel(&p.from), safe_rel(&p.to)) else {
         return (StatusCode::BAD_REQUEST, "bad path").into_response();
     };
+    if let Some(r) = scope_err(&ctx, &from).or_else(|| scope_err(&ctx, &to)) { return r; }
     let src = app.out.join(&from);
     if !src.exists() {
         return (StatusCode::NOT_FOUND, "нет такого файла или каталога").into_response();
@@ -1992,7 +2023,7 @@ struct MoveReq {
     to: String,
 }
 
-async fn rm(State(app): State<App>, Json(p): Json<PathReq>) -> Response {
+async fn rm(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(p): Json<PathReq>) -> Response {
     let rel = match safe_rel(&p.path) {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
@@ -2000,6 +2031,7 @@ async fn rm(State(app): State<App>, Json(p): Json<PathReq>) -> Response {
     if rel.as_os_str().is_empty() {
         return (StatusCode::FORBIDDEN, "won't delete root").into_response();
     }
+    if let Some(r) = scope_err(&ctx, &rel) { return r; }
     let full = app.out.join(&rel);
     let r = if full.is_dir() {
         tokio::fs::remove_dir_all(&full).await

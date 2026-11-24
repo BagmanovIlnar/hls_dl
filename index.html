@@ -287,9 +287,10 @@ class HlsDownloader extends HTMLElement {
     this.ui.mvc.addEventListener('click', () => this.ui.movem.hidden = true);
     this.ui.mvo.addEventListener('click', () => this.mvGo());
     this.dragify(this.ui.movem, this.ui.mvbox, this.ui.mvtitle);
-    this.ui.up.addEventListener('click', () => this.ls(this.cur.split('/').slice(0, -1).join('/')));
+    const parent = () => this.cur.split('/').slice(0, -1).join('/');
+    this.ui.up.addEventListener('click', () => { if (this.cur !== this._root) this.ls(parent()); });
     this.ui.up.title = 'на уровень выше (перетащите файл сюда, чтобы переместить в родительский каталог)';
-    this.dropTo(this.ui.up, this.cur.split('/').slice(0, -1).join('/'));
+    this.dropTo(this.ui.up, parent); // родитель пересчитывается в момент drop
     this.ui.mk.addEventListener('click', () => this.mkdir());
     this.ui.upb.addEventListener('click', () => this.ui.upl.click());
     this.ui.upl.addEventListener('change', () => this.uploadFiles(this.ui.upl.files));
@@ -362,6 +363,7 @@ class HlsDownloader extends HTMLElement {
   }
 
   startApp(me) {
+    this._root = me.admin ? '' : me.login + '/'; // не-админ живёт в downloads/<логин>/
     this.tick = setInterval(() => this.poll(), 1500);
     this.poll();
     this.loadDirs();
@@ -377,9 +379,10 @@ class HlsDownloader extends HTMLElement {
     const name = (location.pathname.replace(/\/$/, '').split('/')[1] || 'ph') === 'login' ? 'ph' : location.pathname.replace(/\/$/, '').split('/')[1] || 'ph';
     this.page(name, true);
     if (name === 'files') {
-      this.ls(new URLSearchParams(location.search).get('dir') || '');
+      const d = new URLSearchParams(location.search).get('dir') || '';
+      this.ls(d.startsWith(this._root) ? d : this._root);
     } else {
-      this.ls(''); // фон: список освежится к моменту захода в «Загрузки»
+      this.ls(this._root); // фон: список освежится к моменту захода в «Загрузки»
     }
     this._popping = false;
     if (initial) history.replaceState({}, '', location.pathname + location.search);
@@ -811,13 +814,13 @@ class HlsDownloader extends HTMLElement {
       }
       return { name: p ? p.split('/').pop() : 'downloads', path: p, kids };
     };
-    const tree = await build('');
+    const tree = await build(this._root);
     const box = this.ui.mtree;
     box.textContent = '';
     const render = (n) => {
       const row = document.createElement('span');
       row.className = 'row'; row.dataset.p = n.path;
-      row.textContent = (n.path ? '📁 ' : '📂 ') + n.name;
+      row.textContent = n.path === this._root ? '📂 downloads/' + this._root : '📁 ' + n.name;
       row.title = n.path || 'корень';
       row.onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.pickTree(n.path); };
       if (!n.kids.length) return row;
@@ -857,6 +860,7 @@ class HlsDownloader extends HTMLElement {
   }
 
   dropTo(el, dir) {
+    const target = () => (typeof dir === 'function' ? dir() : dir);
     el.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; el.classList.add('over'); });
     el.addEventListener('dragleave', () => el.classList.remove('over'));
     el.addEventListener('drop', async (e) => {
@@ -864,6 +868,7 @@ class HlsDownloader extends HTMLElement {
       el.classList.remove('over');
       const from = e.dataTransfer.getData('text/plain');
       const name = from.split('/').pop();
+      const dir = target();
       const to = (dir ? dir + '/' : '') + name;
       if (!from || to === from) return;
       const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to }) });
@@ -914,11 +919,11 @@ class HlsDownloader extends HTMLElement {
         await walk(c, d + 1);
       }
     };
-    await walk('', 0);
+    await walk(this._root, 0);
     const cur = this.ui.adir.value;
     this.ui.adir.textContent = '';
     const root = document.createElement('option');
-    root.value = ''; root.textContent = 'downloads/ (корень)';
+    root.value = this._root; root.textContent = 'downloads/' + this._root + ' (корень)';
     this.ui.adir.append(root);
     for (const d of dirs) {
       const o = document.createElement('option');
