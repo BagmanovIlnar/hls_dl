@@ -55,6 +55,7 @@ struct App {
     client: reqwest::Client,
     jobs: Arc<Mutex<HashMap<u64, Arc<Job>>>>,
     parallel: Arc<AtomicUsize>, // одновременных загрузок (настройка)
+    db: Arc<Mutex<rusqlite::Connection>>,
     out: PathBuf,
 }
 
@@ -85,12 +86,9 @@ struct NewJob {
 }
 
 // итоговое имя из запроса: чистим мусор, расширение берём от фактического контейнера
-// откуда скачано: append-журнал file→url (последняя запись выигрывает)
+// откуда скачано: таблица sources file→url (последняя запись выигрывает)
 fn record_source(app: &App, file: &str, url: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(app.out.join(".sources.jsonl")) {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", json!({ "file": file, "url": url }));
-    }
+    let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO sources(file, url) VALUES (?1, ?2)", (file, url));
 }
 
 #[derive(Deserialize)]
@@ -128,15 +126,11 @@ async fn source_info(State(app): State<App>, axum::extract::Query(q): axum::extr
         return (StatusCode::BAD_REQUEST, "bad path").into_response();
     };
     let target = rel.to_string_lossy().to_string();
-    let url = std::fs::read_to_string(app.out.join(".sources.jsonl"))
-        .ok()
-        .and_then(|t| {
-            t.lines().rev().find_map(|l| {
-                let v: serde_json::Value = serde_json::from_str(l).ok()?;
-                if v["file"].as_str()? != target { return None }
-                Some(v["url"].as_str()?.to_string())
-            })
-        })
+    let url = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT url FROM sources WHERE file = ?1", [&target], |r| r.get::<_, String>(0))
         .unwrap_or_default();
     // разрешение — из самого файла (ffprobe видеопотока), чтобы отображалась
     // правда о скачанном, а не запрос пользователя
@@ -1553,7 +1547,7 @@ async fn settings_set(State(app): State<App>, Json(req): Json<serde_json::Value>
     };
     let n = n.clamp(1, 8) as usize;
     app.parallel.store(n, Ordering::Relaxed);
-    let _ = std::fs::write(app.out.join(".settings.json"), format!("{{\"parallel\":{n}}}")); // переживает рестарт
+    let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('parallel', ?1)", [n.to_string()]); // переживает рестарт
     Json(json!({ "parallel": n })).into_response()
 }
 
@@ -1981,16 +1975,14 @@ async fn mv(State(app): State<App>, Json(p): Json<MoveReq>) -> Response {
     if let Err(e) = tokio::fs::rename(&src, &dst).await {
         return (StatusCode::CONFLICT, e.to_string()).into_response();
     }
-    // журнал источников ключуется относительным путём — перепривязываем запись
-    if let Ok(entries) = std::fs::read_to_string(app.out.join(".sources.jsonl")) {
-        let f = from.to_string_lossy().to_string();
-        if let Some(url) = entries.lines().rev().find_map(|l| {
-            let v: serde_json::Value = serde_json::from_str(l).ok()?;
-            (v["file"].as_str()? == f).then(|| v["url"].as_str().map(|u| u.to_string())).flatten()
-        }) {
-            record_source(&app, &to.to_string_lossy(), &url);
-        }
-    }
+    // журнал источников ключуется относительным путём — перепривязываем запись (включая содержимое каталога)
+    // length() в sqlite считает символы, не байты — кириллица не ломается
+    let db = app.db.lock().unwrap();
+    let f = from.to_string_lossy().to_string();
+    let t = to.to_string_lossy().to_string();
+    let _ = db.execute("UPDATE sources SET file = ?1 || substr(file, length(?2) + 1) WHERE substr(file, 1, length(?2) + 1) = ?2 || '/'", (&t, &f));
+    let _ = db.execute("UPDATE sources SET file = ?1 WHERE file = ?2", (&t, &f));
+    drop(db);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -2015,7 +2007,15 @@ async fn rm(State(app): State<App>, Json(p): Json<PathReq>) -> Response {
         tokio::fs::remove_file(&full).await
     };
     match r {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // записи журнала источников удаляем вместе с файлом и содержимым каталога
+            let f = rel.to_string_lossy().to_string();
+            let _ = app.db.lock().unwrap().execute(
+                "DELETE FROM sources WHERE file = ?1 OR substr(file, 1, length(?1) + 1) = ?1 || '/'",
+                [&f],
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
     }
 }
@@ -2024,17 +2024,42 @@ async fn rm(State(app): State<App>, Json(p): Json<PathReq>) -> Response {
 async fn main() {
     let out = PathBuf::from("downloads");
     std::fs::create_dir_all(&out).unwrap();
-    let parallel = std::fs::read_to_string(out.join(".settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("parallel").and_then(|p| p.as_u64()))
-        .unwrap_or(2) as usize;
-    // auth: local (users.json, argon2) или ad (LDAP-bind); режим задаёт AUTH_MODE в compose
+    // auth: local (sqlite, argon2) или ad (LDAP-bind); режим задаёт AUTH_MODE в compose
     let mode = if std::env::var("AUTH_MODE").as_deref() == Ok("ad") { AuthMode::Ad } else { AuthMode::Local };
     let db_path = std::env::var("AUTH_DB_FILE").unwrap_or_else(|_| "data/users.sql".into());
     if let Some(par) = std::path::Path::new(&db_path).parent() { std::fs::create_dir_all(par).ok(); }
     let conn = rusqlite::Connection::open(&db_path).unwrap_or_else(|e| panic!("не открыл базу {db_path}: {e}"));
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS users(login TEXT PRIMARY KEY, hash TEXT NOT NULL, admin INTEGER NOT NULL)").unwrap();
+    // всяpersist-обвязка в одной базе: пользователи, настройки, журнал источников
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS users(login TEXT PRIMARY KEY, hash TEXT NOT NULL, admin INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS sources(file TEXT PRIMARY KEY, url TEXT NOT NULL);",
+    )
+    .unwrap();
+    // миграция старого журнала file→url из jsonl
+    if conn.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 0 {
+        if let Ok(t) = std::fs::read_to_string(out.join(".sources.jsonl")) {
+            for l in t.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+                if let (Some(f), Some(u)) = (l["file"].as_str(), l["url"].as_str()) {
+                    let _ = conn.execute("INSERT OR REPLACE INTO sources(file, url) VALUES (?1, ?2)", (f, u));
+                }
+            }
+        }
+    }
+    // parallel из базы; при первом старте — перенос из .settings.json
+    let parallel = conn
+        .query_row("SELECT v FROM settings WHERE k = 'parallel'", [], |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            let n = std::fs::read_to_string(out.join(".settings.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("parallel").and_then(|p| p.as_u64()))
+                .unwrap_or(2);
+            let _ = conn.execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('parallel', ?1)", [n.to_string()]);
+            n
+        }) as usize;
     let mut users = load_users(&conn);
     // первый запуск с json-наследием: переливаем, что смогли прочитать
     if users.is_empty() {
@@ -2071,13 +2096,15 @@ async fn main() {
             println!("создан стартовый администратор (см. ADMIN_USER/ADMIN_PASS)");
         }
     }
-    let auth = Arc::new(Auth { mode, users: Arc::new(Mutex::new(users)), db: Arc::new(Mutex::new(conn)), cache: Arc::new(Mutex::new(HashMap::new())), sessions: Arc::new(Mutex::new(HashMap::new())) });
+    let db = Arc::new(Mutex::new(conn));
+    let auth = Arc::new(Auth { mode, users: Arc::new(Mutex::new(users)), db: db.clone(), cache: Arc::new(Mutex::new(HashMap::new())), sessions: Arc::new(Mutex::new(HashMap::new())) });
     let auth0 = auth.clone();
     let app = App {
         auth: auth0,
         client: reqwest::Client::builder().user_agent(UA).build().unwrap(),
         jobs: Arc::new(Mutex::new(HashMap::new())),
         parallel: Arc::new(AtomicUsize::new(parallel)),
+        db,
         out,
     };
     tokio::spawn(scheduler(app.clone()));
