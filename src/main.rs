@@ -546,15 +546,16 @@ fn pick_variant(text: &str) -> Option<&str> {
     pick_variant_q(text, None)
 }
 
-// вариант из master-плейлиста; q=Some(h) — строго нужная высота, иначе максимальная полоса
+// вариант из master-плейлиста; q=Some(h) — лучшая полоса НЕ ВЫШЕ этой высоты (как height<= в yt-dlp),
+// иначе максимальная. None по q=Some — вариантов не выше запрошенного нет
 fn pick_variant_q(text: &str, q: Option<u64>) -> Option<&str> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let mut best: Option<(u64, &str)> = None;
     for (i, l) in lines.iter().enumerate() {
         if l.starts_with("#EXT-X-STREAM-INF") {
             if let Some(want) = q {
-                if resolution_height(l) != Some(want) {
-                    continue; // не та высота
+                if resolution_height(l).map_or(true, |h| h > want) {
+                    continue; // выше запрошенного или без RESOLUTION — высоту не угадать
                 }
             }
             let bw = bandwidth(l);
@@ -576,11 +577,24 @@ fn attr_uri(s: &str) -> Option<String> {
 }
 
 async fn fetch_playlist(app: &App, url: &str, referer: &str, cookie: &str) -> Result<(Url, String), String> {
-    let mut req = app.client.get(url).header(reqwest::header::REFERER, referer);
-    if !cookie.is_empty() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let res = req.send().await.map_err(|e| format!("fetch {url}: {e}"))?;
+    // транспортный сбой (сеть/туннель рвут соединения) — повторяем; HTTP-статусы НЕ повторяем:
+    // 403/410 у плейлиста — мёртвый токен, 403 страницы пережидается в fetch_page
+    let mut attempt = 0;
+    let res = loop {
+        let mut req = app.client.get(url).header(reqwest::header::REFERER, referer);
+        if !cookie.is_empty() {
+            req = req.header(reqwest::header::COOKIE, cookie);
+        }
+        match req.send().await {
+            Ok(r) => break r,
+            Err(e) if attempt < 2 => {
+                attempt += 1;
+                eprintln!("fetch {}: транспортный сбой, повтор {attempt}: {}", url.chars().take(90).collect::<String>(), cause(&e));
+                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+            }
+            Err(e) => return Err(format!("fetch {url}: {e}")),
+        }
+    };
     if !res.status().is_success() {
         let c = res.status();
         let hint = if c.as_u16() == 403 || c.as_u16() == 410 {
@@ -652,27 +666,46 @@ fn quality_near(html: &str, from: usize) -> Option<u64> {
     num.parse().ok()
 }
 
-async fn get_retry(app: &App, url: &Url, referer: &str, cookie: &str) -> Result<Vec<u8>, String> {    for attempt in 0..3 {
+// корневая причина сбоя: Display у reqwest говорит лишь «error sending request», истина — в конце цепочки source
+fn cause(e: &dyn std::error::Error) -> String {
+    let mut cur = e;
+    while let Some(c) = cur.source() {
+        if c.to_string().is_empty() {
+            break;
+        }
+        cur = c;
+    }
+    cur.to_string()
+}
+
+// сегмент с повторами: сеть/туннель рвут соединения (в больших пакетах это проценты запросов) —
+// пережидаем, пауза растёт; мёртвый токен (403/410) повтором не лечится
+const SEG_TRIES: u64 = 6;
+
+async fn get_retry(app: &App, url: &Url, referer: &str, cookie: &str) -> Result<Vec<u8>, String> {
+    for attempt in 0..SEG_TRIES {
         let mut req = app.client.get(url.clone()).header(reqwest::header::REFERER, referer);
         if !cookie.is_empty() {
             req = req.header(reqwest::header::COOKIE, cookie);
         }
-        match req.send().await {
-            Ok(res) if res.status().is_success() => {
-                return res.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
-            }
-            Ok(res) => {
+        let fail = match req.send().await {
+            Ok(res) if !res.status().is_success() => {
                 let code = res.status();
-                if code.as_u16() == 403 || code.as_u16() == 410 {
+                if matches!(code.as_u16(), 403 | 410) {
                     return Err(format!("segment HTTP {code} — token expired, get a fresh playlist URL")); // ponytail: no mid-download re-sign, tokens here live hours
                 }
-                eprintln!("seg {url}: HTTP {code}, retry {attempt}");
+                format!("HTTP {code}")
             }
-            Err(e) => eprintln!("seg {url}: {e}, retry {attempt}"),
-        }
+            Ok(res) => match res.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => cause(&e), // оборвалось посреди чтения
+            },
+            Err(e) => cause(&e),
+        };
+        eprintln!("seg {}: {fail}, повтор {attempt}/{}", url.as_str().chars().take(110).collect::<String>(), SEG_TRIES - 1);
         tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
     }
-    Err(format!("segment failed after 3 tries: {url}"))
+    Err(format!("segment failed after {SEG_TRIES} tries: {url}"))
 }
 
 // качество из URL типа .../1080P_4000K_.../index.m3u8 или _720p_
@@ -697,12 +730,45 @@ fn quality_from_url(u: &str) -> Option<u64> {
     None
 }
 
-// ponytail: безголовый Chrome как универсальный запасной путь — сам грузит страницу,
-// мы слушаем сетевые запросы и ловим .m3u8; потолок: нет прокси-настроек, куки не подставляются
-async fn headless_m3u8(app: &App, url: &str, timeout_s: u64) -> Result<Vec<String>, String> {
-    use chromiumoxide::browser::{Browser, BrowserConfig};
-    use chromiumoxide::cdp::browser_protocol::network::EventRequestWillBeSent;
+// строка из страницы (JS) или None — контекст ещё не готов
+async fn eval_str(page: &chromiumoxide::Page, js: &str) -> Option<String> {
+    page.evaluate(js).await.ok().and_then(|v| v.into_value::<String>().ok())
+}
 
+// readyState=complete: страница тяжёлая, скрипты со ссылками парсятся не мгновенно
+async fn wait_ready(page: &chromiumoxide::Page) {
+    for _ in 0..15 {
+        if eval_str(page, "document.readyState").await.as_deref() == Some("complete") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+}
+
+async fn reload_ready(page: &chromiumoxide::Page) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), page.reload()).await;
+    wait_ready(page).await;
+}
+
+// ссылки из скриптов страницы, открытые в самой странице (TLS хрома): оставляем живые снаружи
+async fn alive_outside(app: &App, page: &chromiumoxide::Page, js: &str, referer: &str) -> Vec<String> {
+    let res = page.evaluate(js).await.map(|v| v.into_value::<serde_json::Value>().unwrap_or_default()).unwrap_or_default();
+    let mut out = Vec::new();
+    for e in res.as_array().into_iter().flatten() {
+        let ok = e.get("ok").and_then(|x| x.as_bool()) == Some(true);
+        if let (true, Some(fu)) = (ok, e.get("url").and_then(|x| x.as_str())) {
+            if fetch_playlist(app, fu, referer, "").await.map_or(false, |(_, b)| b.contains("EXTM3U")) {
+                out.push(fu.to_string());
+            }
+        }
+    }
+    out
+}
+
+// где chromium и с какими флагами. Стартовый URL идёт argv: хром сам открывает страницу — CDP-навигация
+// не нужна (её и топит поток событий). user_data_dir уникальный на КАЖДЫЙ вызов (pid сервера один);
+// вызывающий по завершении зовёт remove_profile
+fn browser_config(start: &str) -> Result<(chromiumoxide::browser::BrowserConfig, std::path::PathBuf), String> {
     let bin = std::env::var("CHROME_BIN")
         .ok()
         .or_else(|| {
@@ -711,23 +777,94 @@ async fn headless_m3u8(app: &App, url: &str, timeout_s: u64) -> Result<Vec<Strin
                 .iter().find(|p| std::path::Path::new(p).exists()).map(|p| p.to_string())
         })
         .ok_or("браузер не найден (CHROME_BIN / chromium)")?;
-    // уникальный user_data_dir на КАЖДЫЙ вызов (pid сервера один) + зачистка после
     let udd = std::env::temp_dir().join(format!(
         "hls-dl-chrome-{}-{}",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
     ));
-    let cfg = BrowserConfig::builder()
+    let cfg = chromiumoxide::browser::BrowserConfig::builder()
         .no_sandbox()
         .chrome_executable(bin)
         .launch_timeout(std::time::Duration::from_secs(15))
         .user_data_dir(&udd)
         .arg(format!("--user-agent={UA}"))
         .arg("--autoplay-policy=no-user-gesture-required".to_string())
-        // стартовый URL как argv: хром сам открывает страницу — CDP-навигация не нужна (её и топит поток событий)
-        .arg(url.to_string())
+        .arg(start.to_string())
         .build()
         .map_err(|e| format!("browser config: {e}"))?;
+    Ok((cfg, udd))
+}
+
+// дважды с паузой: рендереры могут дописывать файлы ~сек после kill
+async fn remove_profile(udd: &std::path::Path) {
+    std::fs::remove_dir_all(udd).ok();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    std::fs::remove_dir_all(udd).ok();
+}
+
+// страницы, которые сайт отдаёт только после JS-challenge (пустышка с кодом 200: скрипт кладёт куку KEY
+// и перезагружает), дочитывает безголовый браузер — challenge он проходит сам
+async fn browser_html(urls: &[String]) -> Result<Vec<String>, String> {
+    use chromiumoxide::browser::Browser;
+    use chromiumoxide::cdp::browser_protocol::page::NavigateParams;
+
+    let (cfg, udd) = browser_config("about:blank")?;
+    eprintln!("список: браузер дочитывает {} страниц с challenge", urls.len());
+    let run = async {
+        let mut browser = match Browser::launch(cfg).await {
+            Ok((b, mut h)) => {
+                tokio::spawn(async move { while h.next().await.is_some() {} }); // CDP живёт, пока его поллят
+                b
+            }
+            Err(e) => return Err(format!("chrome launch: {e}")),
+        };
+        let res = async {
+            let mut out = Vec::new();
+            for url in urls {
+                let page = browser.new_page("about:blank").await.map_err(|e| format!("вкладка: {e}"))?;
+                page.goto(NavigateParams::new(url.clone())).await.map_err(|e| format!("навигация: {e}"))?;
+                // пустышка перезагружается сама (body onload); «Service Unavailable» — лимит сайта, перезагружаем мы
+                let mut html = Err(format!("страница не открылась в браузере: {url}"));
+                for _ in 0..60 {
+                    wait_ready(&page).await; // документ наливается потоком: в недогруженном списка ещё нет
+                    let text = page.content().await.unwrap_or_default();
+                    if text.len() >= STUB_BYTES {
+                        eprintln!("список: браузер отдал страницу {} КБ, роликов в списке: {}", text.len() / 1024, parse_video_list(&text).len());
+                        html = Ok(text);
+                        break;
+                    }
+                    if eval_str(&page, "document.title").await.as_deref() == Some("Service Unavailable") {
+                        tokio::time::sleep(R403).await;
+                        let _ = page.reload().await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
+                let _ = page.close().await;
+                out.push(html?);
+            }
+            Ok(out)
+        }
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), browser.close()).await;
+        let _ = browser.kill().await; // Drop библиотеки процесс НЕ убивает
+        res
+    };
+    let secs = 30 + 30 * urls.len() as u64;
+    let res = match tokio::time::timeout(std::time::Duration::from_secs(secs), run).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("список: браузер не успел за {secs}с")), // процесс убьёт Drop библиотеки (kill_on_drop)
+    };
+    remove_profile(&udd).await;
+    res
+}
+
+// ponytail: безголовый Chrome как универсальный запасной путь — сам грузит страницу,
+// мы слушаем сетевые запросы и ловим .m3u8; потолок: нет прокси-настроек, куки не подставляются
+async fn headless_m3u8(app: &App, url: &str, timeout_s: u64) -> Result<Vec<String>, String> {
+    use chromiumoxide::browser::Browser;
+    use chromiumoxide::cdp::browser_protocol::network::EventRequestWillBeSent;
+
+    let (cfg, udd) = browser_config(url)?;
     eprintln!("headless: launch...");
     let headless_run = async {
         let mut browser = match Browser::launch(cfg).await {
@@ -749,6 +886,42 @@ async fn headless_m3u8(app: &App, url: &str, timeout_s: u64) -> Result<Vec<Strin
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         let page = match page { Some(p) => p, None => return Err("вкладка не появилась".into()) };
+        let referer = origin(&Url::parse(url).map_err(|e| e.to_string())?);
+        // все .m3u8 из скриптов страницы фетчим в самой странице — TLS хрома их открывает;
+        // финальный (r.url) адрес отдаём наружу, жив ли он там — проверяет alive_outside
+        let js2 = r#"(() => {
+          const t = [...document.querySelectorAll('script')].map(s => s.textContent || '').join('\n');
+          const urls = [...new Set([...t.matchAll(/https:[^"'\s]+\.m3u8[^"'\s]*/g)].map(m => m[0].replace(/\\/g, '')))].slice(0, 8);
+          return Promise.all(urls.map(x => fetch(x, { credentials: 'include' })
+            .then(r => r.text().then(b => ({ url: r.url, ok: r.ok && b.includes('EXTM3U') })))
+            .catch(() => ({ url: x, ok: false }))));
+        })()"#;
+        // та же жеребьёвка, что в page_candidates: плохой расклад снаружи даёт 410 — перезагружаем страницу,
+        // пока её ссылки не оживут снаружи. Хороший расклад открывается без плеера: тогда реклама, клики
+        // и ожидание не нужны вовсе
+        let mut blocked = 0;
+        for reload in 0..8 {
+            if reload > 0 {
+                reload_ready(&page).await;
+            }
+            wait_ready(&page).await;
+            // «Service Unavailable» — не розыгрыш, а лимит запросов сайта: переживаем, попытку не тратим
+            if eval_str(&page, "document.title").await.as_deref() == Some("Service Unavailable") {
+                if blocked == R403_TRIES {
+                    return Err("pornhub ограничил запросы (403) — подождите минуту и повторите".into()); // ждать плеер на заглушке бессмысленно
+                }
+                blocked += 1;
+                eprintln!("headless: лимит запросов сайта — жду и перезагружаю ({blocked}/{R403_TRIES})");
+                tokio::time::sleep(R403).await;
+                reload_ready(&page).await;
+            }
+            let early = alive_outside(app, &page, js2, &referer).await;
+            if !early.is_empty() {
+                eprintln!("headless: ссылки из скриптов живы снаружи (розыгрыш {})", reload + 1);
+                return Ok(early);
+            }
+        }
+        eprintln!("headless: ссылки из скриптов мертвы снаружи — жду запросы плеера");
         let mut reqs = page
             .event_listener::<EventRequestWillBeSent>()
             .await
@@ -832,35 +1005,15 @@ async fn headless_m3u8(app: &App, url: &str, timeout_s: u64) -> Result<Vec<Strin
             }
             if u.to_ascii_lowercase().contains(".m3u8") && !found.contains(&u) {
                 eprintln!("headless caught: {u}");
-                let referer = origin(&Url::parse(url).map_err(|e| e.to_string())?);
-                // плеер стартовал — токены активированы: просим у страницы get_media со ВСЕМИ качествами
-                // золото: все .m3u8 из скриптов страницы фетчим в самой странице —
-                // TLS хрома активирует их, финальный (ev-h) URL жив и снаружи, для всех качеств
-                let js2 = r#"(() => {
-                  const t = [...document.querySelectorAll('script')].map(s => s.textContent || '').join('\n');
-                  const urls = [...new Set([...t.matchAll(/https:[^"'\s]+\.m3u8[^"'\s]*/g)].map(m => m[0].replace(/\\/g, '')))].slice(0, 8);
-                  return Promise.all(urls.map(x => fetch(x, { credentials: 'include' })
-                    .then(r => r.text().then(b => ({ url: r.url, ok: r.ok && b.includes('EXTM3U') })))
-                    .catch(() => ({ url: x, ok: false }))));
-                })()"#;
-                let res = page.evaluate(js2).await.map(|v| v.into_value::<serde_json::Value>().unwrap_or_default()).unwrap_or_default();
                 for round in 0..2 {
                     if round == 1 {
                         tokio::time::sleep(std::time::Duration::from_secs(3)).await; // второй круг: часть токенов оживает с задержкой
                     }
-                    let res = page.evaluate(js2).await.map(|v| v.into_value::<serde_json::Value>().unwrap_or_default()).unwrap_or_default();
-                    if let Some(arr) = res.as_array() {
-                        for e in arr.iter() {
-                            if e.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                                if let Some(fu) = e.get("url").and_then(|x| x.as_str()) {
-                                    let fu = fu.to_string();
-                                    if !found.contains(&fu) {
-                                        eprintln!("headless: активировано через хром: {}", &fu.chars().take(90).collect::<String>());
-                                        found.push(fu);
-                                        last_add = tokio::time::Instant::now();
-                                    }
-                                }
-                            }
+                    for fu in alive_outside(app, &page, js2, &referer).await {
+                        if !found.contains(&fu) {
+                            eprintln!("headless: активировано через хром: {}", &fu.chars().take(90).collect::<String>());
+                            found.push(fu);
+                            last_add = tokio::time::Instant::now();
                         }
                     }
                 }
@@ -883,26 +1036,54 @@ async fn headless_m3u8(app: &App, url: &str, timeout_s: u64) -> Result<Vec<Strin
         res
     };
     // +20с на запуск/закрытие и +30с на возможную рекламу (продлевает сам слушатель)
-    tokio::time::timeout(std::time::Duration::from_secs(timeout_s + 55), headless_run)
+    let res = tokio::time::timeout(std::time::Duration::from_secs(timeout_s + 55), headless_run)
         .await
         .map_err(|_| format!("headless: таймаут {timeout_s}+55с"))
-        .and_then(|r| {
-            // дважды с паузой: рендереры могут дописывать файлы ~сек после kill
-            std::fs::remove_dir_all(&udd).ok();
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            std::fs::remove_dir_all(&udd).ok();
-            r
-        })
+        .and_then(|r| r);
+    remove_profile(&udd).await;
+    res
+}
+
+// HTML-сущности в тексте: именованные + числовые (&#039; — типичное в названиях на pornhub)
+fn unesc(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(p) = rest.find('&') {
+        out.push_str(&rest[..p]);
+        rest = &rest[p..];
+        // ; не дальше 12 символов — иначе это просто &, а не сущность
+        let Some(e) = rest.char_indices().take(12).find_map(|(i, c)| (c == ';').then_some(i)) else { break };
+        let name = &rest[1..e];
+        let c = match name {
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "nbsp" => Some(' '),
+            _ if name.starts_with("#x") || name.starts_with("#X") => u32::from_str_radix(&name[2..], 16).ok().and_then(char::from_u32),
+            _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 // кандидаты со страницы: быстрый скрейпинг, при неудаче — безголовый браузер
 // человекочитаемое имя видео из HTML: og:title → <title>, без хвоста « - Сайт»; std, без крейтов
 fn page_title(html: &str) -> Option<String> {
     let low = html.to_ascii_lowercase();
-    let unesc = |t: &str| -> String {
-        t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
-            .replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
-    };
     let mut got: Option<String> = None;
     if let Some(pos) = low.find("og:title") {
         let end = html[pos..].find('>')? + pos;
@@ -930,18 +1111,59 @@ fn page_title(html: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+// 403 у pornhub — не запрет, а лимит запросов («Service Unavailable»), снимается за несколько секунд
+const R403: Duration = Duration::from_secs(4);
+const R403_TRIES: u8 = 5;
+// настоящая страница списка весит ≥ 1 МБ; пустышка защиты сайта — JS-challenge с кодом 200 весом ~1.5 КБ.
+// reqwest её не пройдёт никогда (нужен JS), но под лёгкой нагрузкой она одиночная: пара коротких повторов
+// (дешевле запуска браузера), затем страница уходит браузеру (browser_html)
+const STUB_BYTES: usize = 50_000;
+const STUB_WAIT: Duration = Duration::from_secs(3);
+const STUB_TRIES: u8 = 2;
+// сколько раз переспрашивать страницу в поисках живых ссылок — см. page_candidates
+// (розыгрыш ~1с против запуска Chrome, поэтому основную часть берём на себя без браузера)
+const PAGE_DRAWS: u8 = 5;
+
+// страница видео с переживанием 403 (после разбора списка актера лимит срабатывает именно тут)
+async fn fetch_page(app: &App, url: &str, referer: &str, cookie: &str) -> Result<String, String> {
+    let mut tries = 0;
+    loop {
+        match fetch_playlist(app, url, referer, cookie).await {
+            Err(e) if e.starts_with("playlist 403") && tries < R403_TRIES => {
+                tries += 1;
+                eprintln!("pornhub: лимит запросов — жду и повторяю ({tries}/{R403_TRIES})");
+                tokio::time::sleep(R403).await;
+            }
+            r => return r.map(|(_, html)| html),
+        }
+    }
+}
+
 async fn page_candidates(app: &App, url: &str, referer: &str, cookie: &str) -> Result<Vec<(Option<u64>, String)>, String> {
-    let html = fetch_playlist(app, url, referer, cookie).await?.1;
-    let mut cands = extract_m3u8_urls(&html);
-    if !cands.is_empty() && std::env::var("HLS_FORCE_HEADLESS").is_err() {
+    // жеребьёвка ссылок: сайт при КАЖДОМ запросе страницы отдаёт один из двух шардов. Хороший (ev-h,
+    // токен hash=) открывается откуда угодно; плохой (hv-h, токен h=/e=) — только из настоящего браузера,
+    // снаружи 410. Хороший выпадает примерно трети запросов — не повезло, переспрашиваем
+    let forced = std::env::var("HLS_FORCE_HEADLESS").is_ok();
+    for draw in 1..=if forced { 1 } else { PAGE_DRAWS } {
+        if draw > 1 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let cands = extract_m3u8_urls(&fetch_page(app, url, referer, cookie).await?);
+        if forced {
+            break; // режим HLS_FORCE_HEADLESS: страница — только проверка, дальше браузер
+        }
+        // успех = живой плейлист (EXTM3U) у одного из первых кандидатов
         for (_, u) in cands.iter().take(3) {
-            // успех = живой плейлист (EXTM3U); 3 промаха = мёртвые токены → нужен браузер
             if let Ok((_, body)) = fetch_playlist(app, u, referer, cookie).await {
                 if body.contains("EXTM3U") {
+                    if draw > 1 {
+                        eprintln!("scrape: рабочий шард выпал с розыгрыша {draw}");
+                    }
                     return Ok(cands);
                 }
             }
         }
+        eprintln!("scrape: шард страницы мёртв снаружи (розыгрыш {draw}/{PAGE_DRAWS})");
     }
     eprintln!("scrape пуст/мёртв для {url} — запуск безголового Chrome");
     // ponytail: до 2 попыток — клик по плееру может утонуть в CDP-потоке, со второй обычно прокатывает
@@ -1155,12 +1377,14 @@ async fn run_job(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(),
     } else {
         let mut cands = page_candidates(app, url.as_str(), &referer, &req.cookie).await?;
         if let Some(q) = req.quality {
-            let exact: Vec<_> = cands.iter().filter(|(cq, _)| cq == &Some(q)).cloned().collect();
-            if exact.is_empty() {
-                let have: Vec<u64> = cands.iter().filter_map(|(q, _)| *q).collect();
-                return Err(format!("quality {q}p not found, available: {have:?}"));
+            // не выше запрошенного, от лучшего: в гриде актера качество выбирается вслепую, до пробы
+            let mut below: Vec<_> = cands.iter().filter(|(h, _)| h.map_or(false, |h| h <= q)).cloned().collect();
+            below.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            if below.is_empty() {
+                let have: Vec<u64> = cands.iter().filter_map(|(h, _)| *h).collect();
+                return Err(format!("quality ≤{q}p not found, available: {have:?}"));
             }
-            cands = exact;
+            cands = below;
         }
         // прямой файл (get_media tube-сайтов): один стримящийся GET вместо сегментов
         if let Some(file_url) = cands.iter().find(|(_, u)| !u.to_ascii_lowercase().contains(".m3u8")).map(|(_, u)| u.clone()) {
@@ -1169,11 +1393,14 @@ async fn run_job(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(),
         // ponytail: пробуем первые 8 кандидатов, у tube-сайтов их 3-5
         let mut best: Option<(u64, Url, String)> = None;
         for (_, u) in cands.iter().take(8) {
-            if let Ok((b, t)) = fetch_playlist(app, u, &referer, &req.cookie).await {
-                let bw = top_bandwidth(&t);
-                if best.as_ref().map_or(true, |(x, _, _)| bw > *x) {
-                    best = Some((bw, b, t));
+            match fetch_playlist(app, u, &referer, &req.cookie).await {
+                Ok((b, t)) => {
+                    let bw = top_bandwidth(&t);
+                    if best.as_ref().map_or(true, |(x, _, _)| bw > *x) {
+                        best = Some((bw, b, t));
+                    }
                 }
+                Err(e) => eprintln!("кандидат не открылся: {e}"),
             }
         }
         best.map(|(_, b, t)| (b, t)).ok_or("none of the m3u8 links opened")?
@@ -1184,6 +1411,10 @@ async fn run_job(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(),
         Some(v) => {
             let vu = base.join(v).map_err(|e| e.to_string())?;
             fetch_playlist(app, vu.as_str(), &referer, &req.cookie).await?
+        }
+        // master без варианта ≤ запрошенного: без этой ветки скачали бы сущности вариантов вместо сегментов
+        None if req.quality.is_some() && text.contains("#EXT-X-STREAM-INF") => {
+            return Err(format!("quality ≤{}p not found in master playlist", req.quality.unwrap_or(0)));
         }
         None => (base, text),
     };
@@ -1419,6 +1650,166 @@ async fn yt_probe(url: &Url) -> Response {
     hs.sort_unstable_by(|a, b| b.cmp(a));
     hs.dedup();
     Json(json!({ "qualities": hs, "source": "youtube", "title": v["title"].as_str() })).into_response()
+}
+
+// ── актер: все видео модели (pornhub /model/<имя>) ──────────────────────────
+// имя модели из ссылки: любой поддомен pornhub.com (www/rt/de…), /model/<имя>[/…]; чужое не принимаем
+fn model_name(u: &Url) -> Option<String> {
+    if !u.host_str()?.ends_with("pornhub.com") {
+        return None;
+    }
+    let n = u.path().trim_end_matches('/').strip_prefix("/model/")?.split('/').next()?;
+    (!n.is_empty() && n != "." && n != ".." && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .then(|| n.to_string())
+}
+
+// (viewkey, название) из списка: <a href="/view_video.php?viewkey=…" title="…" class="… thumbnailTitle …">
+// класс отличает ролики модели от «похожих» в шапке той же страницы
+fn parse_video_list(html: &str) -> Vec<(String, String)> {
+    const A: &str = "href=\"/view_video.php?viewkey=";
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while let Some(p) = html[i..].find(A) {
+        let tag = i + p;
+        i = tag + A.len();
+        let Some(vk_end) = html[i..].find('"') else { break };
+        let vk = &html[i..i + vk_end];
+        i += vk_end;
+        let Some(tag_end) = html[i..].find('>') else { break };
+        i += tag_end;
+        let attrs = &html[tag..i];
+        let title = attrs.split("title=\"").nth(1).and_then(|t| t.split('"').next()).map_or_else(String::new, unesc);
+        if attrs.contains("thumbnailTitle") && vk.chars().all(|c| c.is_ascii_alphanumeric()) && !out.iter().any(|(v, _)| v == vk) {
+            out.push((vk.to_string(), if title.is_empty() { vk.to_string() } else { title }));
+        }
+    }
+    out
+}
+
+// (viewkey, название) со всех страниц /model/<имя>/videos (40 роликов/стр.; страница за последней — 404;
+// 403 — лимит запросов сайта, пережидаем). Страницу с challenge дочитывает браузер — иначе список
+// молча обрезался бы. true в кортеже — уперлись в потолок страниц, на сайте есть ещё
+// ponytail: потолок 50 страниц (2000 роликов), 4 страницы одновременно; лимит сайта пережидается повтором (до 5×4с на страницу)
+enum Fetched {
+    Html(String),
+    End,       // страница за последней
+    Challenge, // пустышка: ждёт браузера
+}
+
+async fn model_videos(app: &App, name: &str) -> Result<(Vec<(String, String)>, bool), String> {
+    const MAX_PAGES: u32 = 50;
+    let client = app.client.clone();
+    let url_of = |p: u32| format!("https://www.pornhub.com/model/{name}/videos?page={p}");
+    let mut pages = futures::stream::iter(1..=MAX_PAGES)
+        .map(|p| {
+            let client = client.clone();
+            async move {
+                let url = url_of(p);
+                let (mut tries, mut stubs) = (0, 0);
+                let out: Result<Fetched, String> = loop {
+                    let res = client.get(&url).send().await.map_err(|e| format!("pornhub: {}", cause(&e)))?;
+                    if res.status().is_success() {
+                        let html = res.text().await.map_err(|e| cause(&e))?;
+                        if html.len() >= STUB_BYTES {
+                            break Ok(Fetched::Html(html));
+                        }
+                        if stubs >= STUB_TRIES {
+                            eprintln!("pornhub: страница {p} — challenge, дочитает браузер");
+                            break Ok(Fetched::Challenge);
+                        }
+                        stubs += 1;
+                        tokio::time::sleep(STUB_WAIT).await;
+                        continue;
+                    }
+                    break match res.status().as_u16() {
+                        404 => Ok(Fetched::End), // страница за последней
+                        // лимит запросов сайта («Service Unavailable»): снимается через несколько секунд — ждём и повторяем
+                        403 if tries < R403_TRIES => {
+                            tries += 1;
+                            eprintln!("pornhub: лимит запросов, страница {p} — жду и повторяю ({tries}/{R403_TRIES})");
+                            tokio::time::sleep(R403).await;
+                            continue;
+                        }
+                        403 => Err("pornhub ограничил запросы (403) — подождите минуту и повторите".into()),
+                        s => Err(format!("pornhub: HTTP {s} (страница {p})")),
+                    };
+                };
+                out
+            }
+        })
+        .buffered(4);
+    let mut parts: Vec<Option<String>> = Vec::new(); // индекс = страница − 1; None — challenge, ждёт браузера
+    let mut done = 0;
+    while let Some(r) = pages.next().await {
+        done += 1;
+        parts.push(match r? {
+            Fetched::Html(h) => Some(h),
+            Fetched::Challenge => None,
+            Fetched::End => break,
+        });
+    }
+    if parts.iter().any(Option::is_none) {
+        let urls: Vec<String> = (1..=parts.len() as u32).filter(|p| parts[(*p - 1) as usize].is_none()).map(|p| url_of(p)).collect();
+        for (slot, html) in parts.iter_mut().filter(|s| s.is_none()).zip(browser_html(&urls).await?) {
+            *slot = Some(html);
+        }
+    }
+    let mut list = Vec::new();
+    for html in parts.iter().flatten() {
+        let vids = parse_video_list(html);
+        if vids.is_empty() {
+            if list.is_empty() {
+                return Err("на странице нет списка видео: разметка изменилась или модель не найдена".into());
+            }
+            break;
+        }
+        list.extend(vids);
+    }
+    Ok((list, done == MAX_PAGES as usize))
+}
+
+#[derive(Deserialize)]
+struct ActorReq {
+    url: String,
+}
+
+async fn actor_videos(State(app): State<App>, Json(req): Json<ActorReq>) -> Response {
+    let name = match Url::parse(req.url.trim()).ok().and_then(|u| model_name(&u)) {
+        Some(n) => n,
+        None => return (StatusCode::BAD_REQUEST, "нужна ссылка вида https://www.pornhub.com/model/…").into_response(),
+    };
+    match model_videos(&app, &name).await {
+        Ok((list, cut)) => {
+            // реальные качества каждой страницы (mediaDefinition в HTML): один GET на видео, без браузера;
+            // не открылась — пусто, в гриде останется «Авто»
+            let app = &app;
+            let list: Vec<(String, String, Vec<u64>)> = futures::stream::iter(list)
+                .map(|(vk, t)| async move {
+                    let url = format!("https://www.pornhub.com/view_video.php?viewkey={vk}");
+                    let mut q: Vec<u64> = Vec::new();
+                    let page = tokio::time::timeout(Duration::from_secs(20), fetch_page(app, &url, "https://www.pornhub.com/", "")).await;
+                    if let Ok(Ok(html)) = page {
+                        for (h, _) in extract_m3u8_urls(&html) {
+                            if let Some(h) = h {
+                                if !q.contains(&h) {
+                                    q.push(h);
+                                }
+                            }
+                        }
+                    }
+                    q.sort_unstable_by(|a, b| b.cmp(a));
+                    (vk, t, q)
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+            Json(json!({
+                "list": list.iter().map(|(vk, t, q)| json!({ "url": format!("https://www.pornhub.com/view_video.php?viewkey={vk}"), "title": t, "qualities": q })).collect::<Vec<_>>(),
+                "cut": cut,
+            })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
+    }
 }
 
 async fn index() -> Response {
@@ -2157,6 +2548,7 @@ async fn main() {
         .route("/api/move", post(mv))
         .route("/api/upload", post(upload).layer(axum::extract::DefaultBodyLimit::max(10 << 30)))
         .route("/api/probe", post(probe))
+        .route("/api/actor", post(actor_videos))
         .route("/api/settings", get(settings_get).post(settings_set))
         .route("/api/jobs", get(jobs_list).post(new_job))
         .route("/api/jobs/{id}", get(job_status).delete(job_delete))
@@ -2177,6 +2569,42 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_is_a_cap_not_exact_height() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160\n2160.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n1080.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8\n";
+        assert_eq!(pick_variant_q(master, Some(1080)), Some("1080.m3u8"));
+        assert_eq!(pick_variant_q(master, Some(900)), Some("720.m3u8")); // нет 900 — берём ниже
+        assert_eq!(pick_variant_q(master, Some(1000)), Some("720.m3u8"));
+        assert_eq!(pick_variant_q(master, None), Some("2160.m3u8"));
+        let only_higher = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=3840x2160\na.m3u8\n";
+        assert_eq!(pick_variant_q(only_higher, Some(1080)), None); // только выше — ошибка, не молчаливый даунлоад 4К
+    }
+
+    #[test]
+    fn parses_model_video_list() {
+        let html = concat!(
+            "<ul id=\"hottestMenuSection\"><li class=\"videoBox\"><a href=\"/view_video.php?viewkey=beef0001\" title=\"Чужой ролик из похожих\" class=\"linkVideoThumb\">x</a></li></ul>",
+            "<ul id=\"mostRecentVideosSection\"><li class=\"pcVideoListItem videoblock videoBox\" data-video-vkey=\"ph6af4ef1c45\">",
+            "<a href=\"/view_video.php?viewkey=ph6af4ef1c45\" title=\"Don&#039;t Stop &amp; Run\" class=\"latestThumb linkVideoThumb\">",
+            "<span class=\"title\"><a href=\"/view_video.php?viewkey=ph6af4ef1c45\" title=\"Don&#039;t Stop &amp; Run\" class=\"thumbnailTitle \">Don&#039;t Stop</a>",
+            "<li class=\"videoBox\"><a href=\"/view_video.php?viewkey=69df86a50a57c\" title=\"Second &quot;video&quot; &lt;2&gt;\" class=\"thumbnailTitle \">",
+            "<li class=\"videoBox\"><a href=\"/view_video.php?viewkey=bad%20key\" title=\"no\" class=\"thumbnailTitle \">",
+        );
+        assert_eq!(
+            parse_video_list(html),
+            vec![
+                ("ph6af4ef1c45".into(), "Don't Stop & Run".into()),
+                ("69df86a50a57c".into(), "Second \"video\" <2>".into()),
+            ]
+        );
+        let m = |s: &str| Url::parse(s).ok().and_then(|u| model_name(&u));
+        assert_eq!(m("https://rt.pornhub.com/model/alexa-moorex"), Some("alexa-moorex".into()));
+        assert_eq!(m("https://www.pornhub.com/model/alexa-moorex/videos?page=2"), Some("alexa-moorex".into()));
+        assert_eq!(m("https://www.pornhub.com/channels/bangbrosnetwork"), None);
+        assert_eq!(m("https://evil.com/model/alexa-moorex"), None);
+        assert_eq!(m("https://www.pornhub.com/model/../videos"), None);
+    }
 
     #[test]
     fn res_label_buckets() {

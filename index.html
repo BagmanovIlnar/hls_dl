@@ -12,6 +12,11 @@
 <hls-downloader></hls-downloader>
 
 <script>
+const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// варианты [value, подпись] общих селектов и строк грида; cur — value выбранного
+const FMT = [['', 'Как есть (mp4/ts)'], ['mp4', 'MP4'], ['mkv', 'MKV'], ['ts', 'TS'], ['mp3', 'MP3 (только звук)']];
+const AUTO = [['', 'Авто (лучшее)']]; // варианты качества в гриде актера — только реальные, со страниц видео
+const opt = (list, cur = '') => list.map(([v, t]) => `<option value="${v}"${String(v) === cur ? ' selected' : ''}>${t}</option>`).join('');
 class HlsDownloader extends HTMLElement {
   connectedCallback() {
     if (this.shadowRoot) return;
@@ -55,6 +60,8 @@ class HlsDownloader extends HTMLElement {
         .mbox { background: #1b1b1b; border: 1px solid #333; border-radius: 10px; padding: 18px; width: min(560px, 92vw); box-sizing: border-box; display: grid; gap: 10px; text-align: center; }
         .mbox h4 { margin: 0 0 4px; text-align: left; }
         .mbox .grid { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: center; text-align: left; }
+        .mbox .grid.two { grid-template-columns: 110px minmax(0, 1fr) 110px minmax(0, 1fr); } /* вторая пара колонок — общие формат/качество над таблицей */
+        .grid.two input { grid-column: 2 / -1; }
         .mfoot { display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px; }
         .mfoot .st2 { flex: 1; text-align: left; color: #888; font-size: 12px; align-self: center; }
         .row { display: flex; align-items: center; gap: 10px; }
@@ -102,6 +109,11 @@ class HlsDownloader extends HTMLElement {
         .settings label { color: #aaa; }
         .toast { position: fixed; bottom: 16px; right: 16px; background: #2a2a2a; border: 1px solid #444; border-radius: 8px; padding: 10px 16px; z-index: 200; transition: opacity .4s; }
         .toast.err { border-color: #ff7b72; color: #ff9b94; }
+        .mbox.wide { width: min(1000px, 94vw); }
+        .scr { max-height: 62vh; overflow: auto; text-align: left; border: 1px solid #2a2a2a; border-radius: 8px; }
+        .scr th { position: sticky; top: 0; background: #1b1b1b; z-index: 1; }
+        .agrid input.nm { width: 100%; min-width: 320px; box-sizing: border-box; }
+        .agrid select { width: 100%; }
         [hidden] { display: none !important; }
       </style>
       <div class="app">
@@ -121,6 +133,7 @@ class HlsDownloader extends HTMLElement {
       <section class="pg-ph">
         <div class="toolbar">
           <button class="act add" type="button">＋ Добавить</button>
+          <button class="act actor" type="button">＋ Добавить актера</button>
           <button class="act del" type="button" disabled>🗑 Удалить</button>
           <span class="spacer"></span>
           <span class="hint">клик по строке — выбор</span>
@@ -213,13 +226,7 @@ class HlsDownloader extends HTMLElement {
               <label>Ссылка</label><input class="url" type="url" placeholder="https://…" required>
               <label>Имя файла</label><input class="name" type="text" placeholder="подставится из ссылки, расширение добавится само">
               <label>Качество</label><select class="q"><option value="">Авто (лучшее)</option></select>
-              <label>Формат</label><select class="fmt">
-                <option value="">Как есть (mp4/ts)</option>
-                <option value="mp4">MP4</option>
-                <option value="mkv">MKV</option>
-                <option value="ts">TS</option>
-                <option value="mp3">MP3 (только звук)</option>
-              </select>
+              <label>Формат</label><select class="fmt">${opt(FMT)}</select>
               <label>Каталог</label><select class="dir"></select>
             </div>
             <div class="mfoot">
@@ -230,6 +237,29 @@ class HlsDownloader extends HTMLElement {
           </div>
         </div>
 
+      <div class="modal actm" hidden>
+          <div class="mbox wide">
+            <h4>Все видео актера — Pornhub</h4>
+            <div class="grid two">
+              <label>Ссылка</label><input class="aurl" type="url" placeholder="https://www.pornhub.com/model/…" required>
+              <label>Каталог</label><input class="dir" list="dls" placeholder="папка в downloads/, пусто — корень" autocomplete="off">
+              <label>Все: формат</label><select class="fmt" title="Меняет формат в каждой строке таблицы">${opt(FMT)}</select>
+              <label>Все: качество</label><select class="q" title="Меняет качество в каждой строке таблицы; варианты — найденные у видео, где такого нет — строка остаётся как была">${opt(AUTO)}</select>
+            </div>
+            <datalist id="dls"></datalist>
+            <div class="scr" hidden>
+              <table class="agrid">
+                <thead><tr><th><input class="all" type="checkbox" title="выбрать все / снять все"></th><th>Название (имя файла)</th><th style="width:160px">Формат</th><th style="width:140px">Качество</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="mfoot">
+              <span class="st2"></span>
+              <button class="ghost cancel" type="button">Отмена</button>
+              <button class="act ok" type="button" disabled>Скачать выбранные</button>
+            </div>
+          </div>
+        </div>
       <div class="modal userm" hidden>
         <div class="mbox">
           <h4 class="utitle">Пользователь</h4>
@@ -267,6 +297,7 @@ class HlsDownloader extends HTMLElement {
       infom: $('.infom'), iname: $('.infom .nm2'), ifmt: $('.infom .fmt2'), isz: $('.infom .sz2'), irsl: $('.infom .rsl2'), isvc: $('.infom .svc2'), isrc: $('.infom .src2'), iclose: $('.infom .iclose'),
       movem: $('.movem'), mvbox: $('.movem .mvb'), mvtitle: $('.movem .mtitle2'), mtree: $('.movem .mtree'), mvc: $('.movem .mvc'), mvo: $('.movem .mvo'),
       par: $('.par'), save: $('.save'), ok2: $('.ok2'),
+      actor: $('.actor'), actm: $('.actm'), saurl: $('.actm .aurl'), sdir: $('.actm .dir'), sfmt: $('.actm .grid .fmt'), sq: $('.actm .grid .q'), sdls: $('#dls'), sst: $('.actm .st2'), sscr: $('.actm .scr'), stb: $('.actm tbody'), sall: $('.actm .all'), scancel: $('.actm .cancel'), sok: $('.actm .ok'),
       toast: $('.toast'),
       login: $('.login'), luser: $('.luser'), lpass: $('.lpass'), lgo: $('.lgo'), lerr: $('.lerr'), out: $('.out'),
     };
@@ -283,6 +314,14 @@ class HlsDownloader extends HTMLElement {
     this.ui.aok.addEventListener('click', () => this.addJob());
     this.ui.acancel.addEventListener('click', () => this.closeAdd());
     this.ui.aurl.addEventListener('change', () => this.probe());
+    this.ui.actor.addEventListener('click', () => this.openActor());
+    this.ui.saurl.addEventListener('change', () => this.actorProbe());
+    this.ui.scancel.addEventListener('click', () => (this.ui.actm.hidden = true));
+    this.ui.sfmt.addEventListener('change', () => this.actorAll('.fmt', this.ui.sfmt.value));
+    this.ui.sq.addEventListener('change', () => this.actorAll('.q', this.ui.sq.value));
+    this.ui.sall.addEventListener('change', () => { this.ui.stb.querySelectorAll('.ck').forEach((c) => (c.checked = this.ui.sall.checked)); this.actorSel(); });
+    this.ui.stb.addEventListener('change', (e) => { if (e.target.classList.contains('ck')) this.actorSel(); });
+    this.ui.sok.addEventListener('click', () => this.actorGo());
     this.ui.aname.addEventListener('input', () => this._nameTouched = true);
     this.ui.mvc.addEventListener('click', () => this.ui.movem.hidden = true);
     this.ui.mvo.addEventListener('click', () => this.mvGo());
@@ -315,6 +354,7 @@ class HlsDownloader extends HTMLElement {
       if (e.key !== 'Escape') return;
       if (!this.ui.pvm.hidden) this.closePreview();
       else if (!this.ui.addm.hidden) this.closeAdd();
+      else if (!this.ui.actm.hidden) this.ui.actm.hidden = true;
       else if (!this.ui.movem.hidden) this.ui.movem.hidden = true;
       else if (!this.ui.infom.hidden) this.ui.infom.hidden = true;
       else if (!this.ui.userm.hidden) this.ui.userm.hidden = true;
@@ -412,7 +452,6 @@ class HlsDownloader extends HTMLElement {
       if (!Array.isArray(jobs)) return;
     } catch { return; }
     this._lastStates = this._lastStates || {};
-    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const stTxt = { queued: 'в очереди', running: 'качается', done: 'готово', error: 'ошибка' };
     const isYt = (u) => /(^|\.)youtu\.?be/i.test(String(u).split('/')[2] || '');
     for (const j of jobs) {
@@ -559,6 +598,86 @@ class HlsDownloader extends HTMLElement {
     }
   }
 
+  // ---------- актер: все видео модели, грид с чекбоксами → в очередь по одному ----------
+  openActor() {
+    this._agen = (this._agen || 0) + 1; // поздний ответ прошлой ссылки не дорисуется
+    this.ui.saurl.value = '';
+    this.ui.sst.textContent = 'Список собирается при вводе ссылки';
+    this.ui.sscr.hidden = true;
+    this.ui.sok.textContent = 'Скачать выбранные';
+    this.ui.sok.disabled = true;
+    this.ui.actm.hidden = false;
+    this.ui.saurl.focus();
+    this.loadDirs();
+  }
+
+  async actorProbe() {
+    const url = this.ui.saurl.value.trim();
+    if (!url || this.ui.actm.hidden) return;
+    const gen = this._agen = (this._agen || 0) + 1;
+    this.ui.sok.disabled = true;
+    this.ui.sscr.hidden = true;
+    this.ui.sst.textContent = 'Собираю список видео и качества… (до ~1 мин)';
+    try {
+      const res = await fetch('/api/actor', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+      if (!res.ok) throw new Error((await res.text()).slice(0, 160));
+      const j = await res.json();
+      if (gen !== this._agen) return;
+      this._vids = j.list;
+      // новые строки стартуют с общих значений над таблицей; качества — реальные, со страницы каждого видео
+      const fmt = opt(FMT, this.ui.sfmt.value);
+      const qs = [...new Set(j.list.flatMap((v) => v.qualities))].sort((a, b) => b - a);
+      this.ui.sq.innerHTML = opt(AUTO.concat(qs.map((h) => [h, h + 'p'])), this.ui.sq.value);
+      this.ui.stb.innerHTML = j.list.map((v, i) => `<tr data-i="${i}"><td><input class="ck" type="checkbox" checked></td><td><input class="nm" value="${esc(v.title)}"></td><td><select class="fmt">${fmt}</select></td><td><select class="q" title="${v.qualities.length ? 'качества со страницы видео' : 'качества не определились — скачается лучшее'}">${opt(AUTO.concat(v.qualities.map((h) => [h, h + 'p'])), this.ui.sq.value)}</select></td></tr>`).join('');
+      this.ui.sscr.hidden = false;
+      const known = j.list.filter((v) => v.qualities.length).length;
+      this.ui.sst.textContent = (j.cut ? `Видео: ${j.list.length} — это потолок (50 страниц), на сайте есть ещё` : `Видео: ${j.list.length}`) + ` · качества найдены у ${known}`;
+      this.actorSel();
+    } catch (e) {
+      if (gen === this._agen) this.ui.sst.textContent = String(e.message);
+    }
+  }
+
+  // сколько отмечено: надпись кнопки + квадратик «все»
+  actorSel() {
+    const cks = [...this.ui.stb.querySelectorAll('.ck')];
+    const n = cks.filter((c) => c.checked).length;
+    this.ui.sall.checked = n > 0;
+    this.ui.sall.indeterminate = n > 0 && n < cks.length;
+    this.ui.sok.disabled = n === 0;
+    this.ui.sok.textContent = `Скачать выбранные (${n})`;
+  }
+
+  // общее значение каждой строке грида; где такого варианта нет — строку не трогаем (иначе select сбросился бы в пусто)
+  actorAll(cls, v) {
+    this.ui.stb.querySelectorAll(cls).forEach((s) => { if ([...s.options].some((o) => o.value === v)) s.value = v; });
+  }
+
+  async actorGo() {
+    const d = this.ui.sdir.value.trim();
+    const dir = !d ? null : d.startsWith(this._root) ? d : this._root + d; // не-админ: новая папка только у себя
+    const rows = [...this.ui.stb.rows].filter((tr) => tr.querySelector('.ck').checked);
+    this.ui.sok.disabled = true;
+    for (const [i, tr] of rows.entries()) {
+      this.ui.sok.textContent = `Добавляю ${i + 1}/${rows.length}…`;
+      const val = (c) => tr.querySelector(c).value.trim();
+      try {
+        const res = await fetch('/api/jobs', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: this._vids[+tr.dataset.i].url, name: val('.nm') || null, format: val('.fmt') || null, quality: parseInt(val('.q'), 10) || null, dir }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        tr.querySelector('.ck').checked = false; // добавленное не повторится при повторном нажатии
+      } catch (e) {
+        this.say('Не добавилось: ' + e.message, true);
+        break; // модалка остаётся: повторное нажатие продолжит с этого места
+      }
+    }
+    if (!this.ui.stb.querySelector('.ck:checked')) this.ui.actm.hidden = true; // всё добавили
+    this.actorSel();
+    this.poll();
+  }
+
   // ---------- загрузки (файлы) ----------
   davUrl(p) { return '/dav/' + p.split('/').filter(Boolean).map(encodeURIComponent).join('/'); }
   fmtSize(n) {
@@ -578,7 +697,6 @@ class HlsDownloader extends HTMLElement {
     this.cur = j.path || '';
     if (dirChanged && this._page === 'files' && !this._popping) history.pushState({}, '', '/files' + (this.cur ? '?dir=' + encodeURIComponent(this.cur) : ''));
     this.ui.crumb.textContent = 'downloads/' + this.cur;
-    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     this.ui.files.textContent = '';
     const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
     for (const e of j.entries) {
@@ -693,7 +811,6 @@ class HlsDownloader extends HTMLElement {
     if (!Array.isArray(list)) return;
     if (!list.some((u) => u.login === this._usel)) this._usel = null; // выбранного не стало
     this.ui.utable.textContent = '';
-    const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     for (const u of list) {
       const tr = document.createElement('tr');
       if (u.login === this._usel) tr.className = 'on';
@@ -931,6 +1048,12 @@ class HlsDownloader extends HTMLElement {
       this.ui.adir.append(o);
     }
     if ([...this.ui.adir.options].some((o) => o.value === cur)) this.ui.adir.value = cur;
+    this.ui.sdls.textContent = ''; // те же каталоги — подсказками в поле «Каталог» актера (новую папку можно вписать)
+    for (const d of dirs) {
+      const o = document.createElement('option');
+      o.value = d;
+      this.ui.sdls.append(o);
+    }
   }
 
   // ---------- настройки ----------
