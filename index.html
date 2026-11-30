@@ -61,7 +61,7 @@ class HlsDownloader extends HTMLElement {
         .mbox h4 { margin: 0 0 4px; text-align: left; }
         .mbox .grid { display: grid; grid-template-columns: 110px 1fr; gap: 10px; align-items: center; text-align: left; }
         .mbox .grid.two { grid-template-columns: 110px minmax(0, 1fr) 110px minmax(0, 1fr); } /* вторая пара колонок — общие формат/качество над таблицей */
-        .grid.two input { grid-column: 2 / -1; }
+        .grid.two input, .grid.two .dir { grid-column: 2 / -1; }
         .mfoot { display: flex; gap: 10px; justify-content: flex-end; margin-top: 6px; }
         .mfoot .st2 { flex: 1; text-align: left; color: #888; font-size: 12px; align-self: center; }
         .row { display: flex; align-items: center; gap: 10px; }
@@ -242,11 +242,10 @@ class HlsDownloader extends HTMLElement {
             <h4>Все видео актера — Pornhub</h4>
             <div class="grid two">
               <label>Ссылка</label><input class="aurl" type="url" placeholder="https://www.pornhub.com/model/…" required>
-              <label>Каталог</label><input class="dir" list="dls" placeholder="папка в downloads/, пусто — корень" autocomplete="off">
+              <label>Каталог</label><select class="dir"></select>
               <label>Все: формат</label><select class="fmt" title="Меняет формат в каждой строке таблицы">${opt(FMT)}</select>
               <label>Все: качество</label><select class="q" title="Меняет качество в каждой строке таблицы; варианты — найденные у видео, где такого нет — строка остаётся как была">${opt(AUTO)}</select>
             </div>
-            <datalist id="dls"></datalist>
             <div class="scr" hidden>
               <table class="agrid">
                 <thead><tr><th><input class="all" type="checkbox" title="выбрать все / снять все"></th><th>Название (имя файла)</th><th style="width:160px">Формат</th><th style="width:140px">Качество</th></tr></thead>
@@ -297,7 +296,7 @@ class HlsDownloader extends HTMLElement {
       infom: $('.infom'), iname: $('.infom .nm2'), ifmt: $('.infom .fmt2'), isz: $('.infom .sz2'), irsl: $('.infom .rsl2'), isvc: $('.infom .svc2'), isrc: $('.infom .src2'), iclose: $('.infom .iclose'),
       movem: $('.movem'), mvbox: $('.movem .mvb'), mvtitle: $('.movem .mtitle2'), mtree: $('.movem .mtree'), mvc: $('.movem .mvc'), mvo: $('.movem .mvo'),
       par: $('.par'), save: $('.save'), ok2: $('.ok2'),
-      actor: $('.actor'), actm: $('.actm'), saurl: $('.actm .aurl'), sdir: $('.actm .dir'), sfmt: $('.actm .grid .fmt'), sq: $('.actm .grid .q'), sdls: $('#dls'), sst: $('.actm .st2'), sscr: $('.actm .scr'), stb: $('.actm tbody'), sall: $('.actm .all'), scancel: $('.actm .cancel'), sok: $('.actm .ok'),
+      actor: $('.actor'), actm: $('.actm'), saurl: $('.actm .aurl'), sdir: $('.actm .dir'), sfmt: $('.actm .grid .fmt'), sq: $('.actm .grid .q'), sst: $('.actm .st2'), sscr: $('.actm .scr'), stb: $('.actm tbody'), sall: $('.actm .all'), scancel: $('.actm .cancel'), sok: $('.actm .ok'),
       toast: $('.toast'),
       login: $('.login'), luser: $('.luser'), lpass: $('.lpass'), lgo: $('.lgo'), lerr: $('.lerr'), out: $('.out'),
     };
@@ -602,6 +601,9 @@ class HlsDownloader extends HTMLElement {
   openActor() {
     this._agen = (this._agen || 0) + 1; // поздний ответ прошлой ссылки не дорисуется
     this.ui.saurl.value = '';
+    this.ui.sfmt.selectedIndex = 0; // окно открывается чистым, как «Добавить»: прошлая настройка не висит до нового списка
+    this.ui.sq.innerHTML = opt(AUTO); // варианты качества появятся вместе со списком
+    this.ui.sdir.selectedIndex = 0; // как «Добавить»: корень, существующие папки подставит loadDirs
     this.ui.sst.textContent = 'Список собирается при вводе ссылки';
     this.ui.sscr.hidden = true;
     this.ui.sok.textContent = 'Скачать выбранные';
@@ -654,8 +656,7 @@ class HlsDownloader extends HTMLElement {
   }
 
   async actorGo() {
-    const d = this.ui.sdir.value.trim();
-    const dir = !d ? null : d.startsWith(this._root) ? d : this._root + d; // не-админ: новая папка только у себя
+    const dir = this.ui.sdir.value || null; // значения — те же, что в «Каталоге» окна «Добавить»
     const rows = [...this.ui.stb.rows].filter((tr) => tr.querySelector('.ck').checked);
     this.ui.sok.disabled = true;
     for (const [i, tr] of rows.entries()) {
@@ -1037,22 +1038,19 @@ class HlsDownloader extends HTMLElement {
       }
     };
     await walk(this._root, 0);
-    const cur = this.ui.adir.value;
-    this.ui.adir.textContent = '';
-    const root = document.createElement('option');
-    root.value = this._root; root.textContent = 'downloads/' + this._root + ' (корень)';
-    this.ui.adir.append(root);
-    for (const d of dirs) {
-      const o = document.createElement('option');
-      o.value = d; o.textContent = d;
-      this.ui.adir.append(o);
-    }
-    if ([...this.ui.adir.options].some((o) => o.value === cur)) this.ui.adir.value = cur;
-    this.ui.sdls.textContent = ''; // те же каталоги — подсказками в поле «Каталог» актера (новую папку можно вписать)
-    for (const d of dirs) {
-      const o = document.createElement('option');
-      o.value = d;
-      this.ui.sdls.append(o);
+    // корень + существующие папки — в «Каталог» окна «Добавить» и окна актера
+    for (const sel of [this.ui.adir, this.ui.sdir]) {
+      const cur = sel.value;
+      sel.textContent = '';
+      const root = document.createElement('option');
+      root.value = this._root; root.textContent = 'downloads/' + this._root + ' (корень)';
+      sel.append(root);
+      for (const d of dirs) {
+        const o = document.createElement('option');
+        o.value = d; o.textContent = d;
+        sel.append(o);
+      }
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
     }
   }
 
