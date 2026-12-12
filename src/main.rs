@@ -42,6 +42,7 @@ struct Job {
     total: AtomicU64, // segments total
     bytes: AtomicU64,
     cancel: AtomicBool,
+    paused: AtomicBool, // пауза одного задания
     child: Mutex<Option<tokio::process::Child>>, // youtube: yt-dlp, отменяется киллом
     quality: AtomicU64, // 0 = авто
     url: Mutex<String>,
@@ -55,6 +56,7 @@ struct App {
     client: reqwest::Client,
     jobs: Arc<Mutex<HashMap<u64, Arc<Job>>>>,
     parallel: Arc<AtomicUsize>, // одновременных загрузок (настройка)
+    paused_all: Arc<AtomicBool>, // глобальная пауза всех загрузок
     db: Arc<Mutex<rusqlite::Connection>>,
     out: PathBuf,
 }
@@ -1351,6 +1353,9 @@ async fn run_yt(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(), 
     if let Some(mut c) = child {
         let _ = c.wait().await;
     }
+    if parked(app, &job) {
+        return Err("paused".into()); // килл ради паузы: задание вернётся в очередь и продолжит по .part
+    }
     if job.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -1485,6 +1490,10 @@ async fn run_job(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(),
                 if job.cancel.load(Ordering::Relaxed) {
                     Err("cancelled".into())
                 } else {
+                    while parked(&app, &job) {
+                        // пауза: новые сегменты не запрашиваем, поток открыт
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
                     get_retry(&app, &segs[i], &referer, &cookie).await
                 }
             }
@@ -1507,6 +1516,11 @@ async fn run_job(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(),
 
     *job.st.lock().unwrap() = JobState::Done(filename);
     Ok(())
+}
+
+// задание припарковано: своя пауза или глобальная
+fn parked(app: &App, job: &Job) -> bool {
+    job.paused.load(Ordering::Relaxed) || app.paused_all.load(Ordering::Relaxed)
 }
 
 // прямое скачивание одного файла (без сегментов): прогресс в байтах, ремукс тот же
@@ -1537,6 +1551,10 @@ async fn download_direct(
     job.total.store(resp.content_length().unwrap_or(0), Ordering::Relaxed);
     let mut got = 0u64;
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read: {e}"))? {
+        // ponytail: пауза держит соединение открытым; долгая пауза может убить его сервером — тогда задача упадёт
+        while parked(app, job) {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
         if job.cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -1893,6 +1911,7 @@ async fn new_job(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Jso
         total: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
         cancel: AtomicBool::new(false),
+        paused: AtomicBool::new(false),
         child: Mutex::new(None),
         quality: AtomicU64::new(req.quality.unwrap_or(0)),
         url: Mutex::new(req.url.chars().take(80).collect()),
@@ -1946,7 +1965,8 @@ async fn scheduler(app: App) {
             for id in ids {
                 match &*jobs[&id].st.lock().unwrap() {
                     JobState::Running => running += 1,
-                    JobState::Queued => queued.push(id),
+                    // припаркованное (своя пауза или глобальная) в очередь старта не берём
+                    JobState::Queued if !parked(&app, &jobs[&id]) => queued.push(id),
                     _ => {}
                 }
             }
@@ -1959,7 +1979,13 @@ async fn scheduler(app: App) {
             let app2 = app.clone();
             tokio::spawn(async move {
                 if let Err(e) = run_job(&app2, id, &req, &job).await {
-                    *job.st.lock().unwrap() = JobState::Failed(e);
+                    if e == "paused" {
+                        // yt-задание припарковано киллом: вернём задание, планировщик перезапустит после паузы
+                        *job.req.lock().unwrap() = Some(req.clone());
+                        *job.st.lock().unwrap() = JobState::Queued;
+                    } else {
+                        *job.st.lock().unwrap() = JobState::Failed(e);
+                    }
                 }
             });
         }
@@ -1968,12 +1994,14 @@ async fn scheduler(app: App) {
 }
 
 async fn jobs_list(State(app): State<App>) -> Response {
+    let all = app.paused_all.load(Ordering::Relaxed);
     let jobs = app.jobs.lock().unwrap();
     let mut ids: Vec<_> = jobs.keys().copied().collect();
     ids.sort_unstable();
     let list: Vec<_> = ids.iter().map(|id| {
         let j = &jobs[id];
         let st = j.st.lock().unwrap();
+        let paused = j.paused.load(Ordering::Relaxed) || all;
         let (state, name, error) = match &*st {
             JobState::Queued => ("queued", None, None),
             JobState::Running => ("running", None, None),
@@ -1990,9 +2018,10 @@ async fn jobs_list(State(app): State<App>) -> Response {
             "bytes": j.bytes.load(Ordering::Relaxed),
             "name": name,
             "error": error,
+            "paused": paused,
         })
     }).collect();
-    Json(list).into_response()
+    Json(json!({ "jobs": list, "all": all })).into_response()
 }
 
 async fn job_delete(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Response {
@@ -2036,6 +2065,40 @@ async fn job_cancel(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Resp
         }
         None => (StatusCode::NOT_FOUND, "no such job").into_response(),
     }
+}
+
+// пауза/пуск одного задания: yt-задание киллится и возвращается в очередь (продолжит по .part)
+async fn job_pause(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Response {
+    match lookup(&app, id) {
+        Some(j) => {
+            if !matches!(&*j.st.lock().unwrap(), JobState::Queued | JobState::Running) {
+                return (StatusCode::CONFLICT, "задание не активно").into_response();
+            }
+            let v = !j.paused.load(Ordering::Relaxed);
+            j.paused.store(v, Ordering::Relaxed);
+            if v {
+                kill_child(&j);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "no such job").into_response(),
+    }
+}
+
+// глобальная пауза/пуск всех загрузок
+async fn pause_all(State(app): State<App>) -> Response {
+    let v = !app.paused_all.load(Ordering::Relaxed);
+    app.paused_all.store(v, Ordering::Relaxed);
+    if v {
+        // yt-процессы киллим (вернутся в очередь), HLS-задачи припаркуются сами на следующем сегменте
+        let jobs: Vec<_> = app.jobs.lock().unwrap().values().cloned().collect();
+        for j in jobs {
+            if matches!(&*j.st.lock().unwrap(), JobState::Running) {
+                kill_child(&j);
+            }
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn job_file(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Response {
@@ -2590,6 +2653,7 @@ async fn main() {
         client: reqwest::Client::builder().user_agent(UA).build().unwrap(),
         jobs: Arc::new(Mutex::new(HashMap::new())),
         parallel: Arc::new(AtomicUsize::new(parallel)),
+        paused_all: Arc::new(AtomicBool::new(false)),
         db,
         out,
     };
@@ -2611,6 +2675,8 @@ async fn main() {
         .route("/api/jobs", get(jobs_list).post(new_job))
         .route("/api/jobs/{id}", get(job_status).delete(job_delete))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
+        .route("/api/jobs/{id}/pause", post(job_pause))
+        .route("/api/pause_all", post(pause_all))
         .route("/api/jobs/{id}/file", get(job_file))
         .route("/api/me", get(me))
         .route("/api/login", post(login))

@@ -55,7 +55,7 @@ class HlsDownloader extends HTMLElement {
         .fill.err { background: #ff7b72; }
         td.num { font-variant-numeric: tabular-nums; color: #aaa; white-space: nowrap; }
         .st { white-space: nowrap; }
-        .st.queued { color: #888; } .st.running { color: #7b6cff; } .st.done { color: #3fb950; } .st.error { color: #ff7b72; }
+        .st.queued { color: #888; } .st.running { color: #7b6cff; } .st.paused { color: #d29922; } .st.done { color: #3fb950; } .st.error { color: #ff7b72; }
         .modal { position: fixed; inset: 0; background: rgba(0,0,0,.82); z-index: 100; display: flex; align-items: center; justify-content: center; }
         .mbox { background: #1b1b1b; border: 1px solid #333; border-radius: 10px; padding: 18px; width: min(560px, 92vw); box-sizing: border-box; display: grid; gap: 10px; text-align: center; }
         .mbox h4 { margin: 0 0 4px; text-align: left; }
@@ -133,13 +133,14 @@ class HlsDownloader extends HTMLElement {
       <section class="pg-ph">
         <div class="toolbar">
           <button class="act add" type="button">＋ Добавить</button>
+          <button class="act pall" type="button" title="пауза/пуск всех загрузок">⏸ Пауза</button>
           <button class="act actor" type="button">＋ Добавить актера</button>
           <button class="act del" type="button" disabled>🗑 Удалить</button>
           <span class="spacer"></span>
           <span class="hint">клик по строке — выбор</span>
         </div>
         <table class="queue">
-          <thead><tr><th>ID</th><th>Ссылка</th><th>Качество</th><th>Статус</th><th>Прогресс</th><th>Скорость</th></tr></thead>
+          <thead><tr><th>ID</th><th>Ссылка</th><th>Качество</th><th>Статус</th><th>Прогресс</th><th>Скорость</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
       </section>
@@ -185,12 +186,13 @@ class HlsDownloader extends HTMLElement {
       <section class="pg-yt" hidden>
         <div class="toolbar">
           <button class="act add2" type="button">＋ Добавить</button>
+          <button class="act pall2" type="button" title="пауза/пуск всех загрузок">⏸ Пауза</button>
           <button class="act del2" type="button" disabled>🗑 Удалить</button>
           <span class="spacer"></span>
           <span class="hint">клик по строке — выбор</span>
         </div>
         <table class="queue">
-          <thead><tr><th>ID</th><th>Ссылка</th><th>Качество</th><th>Статус</th><th>Прогресс</th><th>Скорость</th></tr></thead>
+          <thead><tr><th>ID</th><th>Ссылка</th><th>Качество</th><th>Статус</th><th>Прогресс</th><th>Скорость</th><th></th></tr></thead>
           <tbody class="ytbody"></tbody>
         </table>
       </section>
@@ -286,7 +288,7 @@ class HlsDownloader extends HTMLElement {
 
     const $ = (c) => s.querySelector(c);
     this.ui = {
-      nav: s.querySelector('aside'), tbody: $('.queue tbody'), ytbody: $('.ytbody'), add2: $('.add2'), del2: $('.del2'),
+      nav: s.querySelector('aside'), tbody: $('.queue tbody'), ytbody: $('.ytbody'), add2: $('.add2'), del2: $('.del2'), pall: $('.pall'), pall2: $('.pall2'),
       add: $('.add'), del: $('.del'), addm: $('.addm'), aurl: $('.addm .url'), aname: $('.addm .name'), aq: $('.addm .q'),
       afmt: $('.addm .fmt'), adir: $('.addm .dir'), acancel: $('.addm .cancel'), aok: $('.addm .ok'), ast2: $('.addm .st2'),
       crumb: $('.crumb'), up: $('.up'), files: $('.files'), newdir: $('.newdir'), mk: $('.mk'), upl: $('.upl'), upb: $('.upb'),
@@ -337,6 +339,8 @@ class HlsDownloader extends HTMLElement {
     this.ui.iclose.addEventListener('click', () => this.ui.infom.hidden = true);
     this.ui.add2.addEventListener('click', () => this.openAdd());
     this.ui.del2.addEventListener('click', () => this.delJob2());
+    this.ui.pall.addEventListener('click', () => this.pauseAll());
+    this.ui.pall2.addEventListener('click', () => this.pauseAll());
     this.ui.save.addEventListener('click', () => this.saveSettings());
     this.ui.utb.addEventListener('click', (e) => {
       const b = e.target.closest('button');
@@ -447,11 +451,15 @@ class HlsDownloader extends HTMLElement {
     let jobs;
     try {
       const r = await fetch('/api/jobs');
-      jobs = await r.json();
-      if (!Array.isArray(jobs)) return;
+      const jj = await r.json();
+      if (!Array.isArray(jj.jobs)) return;
+      jobs = jj.jobs;
+      // глобальная пауза: одна кнопка на обе сетки
+      const gt = jj.all ? '▶ Пуск' : '⏸ Пауза';
+      if (this.ui.pall.textContent !== gt) { this.ui.pall.textContent = gt; this.ui.pall2.textContent = gt; }
     } catch { return; }
     this._lastStates = this._lastStates || {};
-    const stTxt = { queued: 'в очереди', running: 'качается', done: 'готово', error: 'ошибка' };
+    const stTxt = { queued: 'в очереди', running: 'качается', done: 'готово', error: 'ошибка', paused: 'пауза' };
     const isYt = (u) => /(^|\.)youtu\.?be/i.test(String(u).split('/')[2] || '');
     for (const j of jobs) {
       if (this._lastStates[j.id] === 'running' && j.state === 'done') {
@@ -474,13 +482,17 @@ class HlsDownloader extends HTMLElement {
         tr.dataset.id = j.id;
         if (this[selKey] === j.id) tr.className = 'sel';
         const errTail = j.error ? ' — ' + String(j.error).slice(0, 90) : '';
+        const active = j.state === 'queued' || j.state === 'running';
         tr.innerHTML = `
           <td class="num">${j.id}</td>
           <td class="url" title="${esc(j.url)}">${esc(j.url)}</td>
           <td class="num">${j.quality ? j.quality + 'p' : 'авто'}</td>
-          <td class="st ${j.state}" title="${esc(errTail)}">${stTxt[j.state] || j.state}${errTail}</td>
+          <td class="st ${j.paused && active ? 'paused' : j.state}" title="${esc(errTail)}">${j.paused && active ? stTxt.paused : stTxt[j.state] || j.state}${errTail}</td>
           <td><div class="bar"><div class="fill ${j.state === 'done' ? 'done' : j.state === 'error' ? 'err' : ''}" style="width:${pct.toFixed(1)}%"></div></div></td>
-          <td class="num">${j.state === 'running' && speed ? this.fmtBytes(speed) + '/с' : (j.state === 'done' ? this.fmtSize(j.bytes) : '')}</td>`;
+          <td class="num">${j.state === 'running' && speed ? this.fmtBytes(speed) + '/с' : (j.state === 'done' ? this.fmtSize(j.bytes) : '')}</td>
+          <td>${active ? `<button class="ghost pp" title="${j.paused ? 'пуск' : 'пауза'}">${j.paused ? '▶' : '⏸'}</button>` : ''}</td>`;
+        const pp = tr.querySelector('.pp');
+        if (pp) pp.addEventListener('click', (e) => { e.stopPropagation(); this.ppJob(j.id); });
         tr.addEventListener('click', () => { this[selKey] = (this[selKey] === j.id ? null : j.id); delBtn.disabled = this[selKey] === null; this.poll(); });
         tb.append(tr);
       }
@@ -490,11 +502,19 @@ class HlsDownloader extends HTMLElement {
     render(this.ui.ytbody, true, 'selYt', this.ui.del2);
   }
 
+  ppJob(id) { // пауза/пуск одного задания
+    fetch('/api/jobs/' + id + '/pause', { method: 'POST' }).then(() => this.poll());
+  }
+
   delJob2() {
     const keep = this.sel;
     this.sel = this.selYt; // удаление в гриде YouTube — тот же эндпоинт
     this.delJob();
     this.sel = keep;
+  }
+
+  pauseAll() { // пауза/пуск всех загрузок
+    fetch('/api/pause_all', { method: 'POST' }).then(() => this.poll());
   }
 
   openAdd() {
