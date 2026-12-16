@@ -728,10 +728,11 @@ class HlsDownloader extends HTMLElement {
         li.className = 'tile';
         li.title = e.name;
         li.innerHTML = `<span class="ic">📁</span><span class="nm">${esc(e.name)}</span>
-          <span class="acts"><button class="ghost mv2" title="переместить">✂</button><button class="ghost rm" title="удалить">✕</button></span>`;
+          <span class="acts"><button class="ghost rn" title="переименовать">✎</button><button class="ghost mv2" title="переместить">✂</button><button class="ghost rm" title="удалить">✕</button></span>`;
         li.onclick = () => this.ls(child);
         this.dragTile(li, child);
         this.dropTo(li, child);
+        li.querySelector('.rn').onclick = (ev) => { ev.stopPropagation(); this.rn(child); };
         li.querySelector('.mv2').onclick = (ev) => { ev.stopPropagation(); this.mv(child); };
         li.querySelector('.rm').onclick = (ev) => { ev.stopPropagation(); this.rm(child, true); };
       } else {
@@ -742,6 +743,7 @@ class HlsDownloader extends HTMLElement {
             <a href="${this.davUrl(child)}" download title="скачать" style="text-decoration:none;align-self:center">⬇</a>
             <button class="ghost pv2" title="просмотр">▶</button>
             <button class="ghost nfo" title="информация">ℹ</button>
+            <button class="ghost rn" title="переименовать">✎</button>
             <button class="ghost mv2" title="переместить">✂</button>
             <button class="ghost rm" title="удалить">✕</button>
           </span>`;
@@ -755,6 +757,7 @@ class HlsDownloader extends HTMLElement {
           this.ui.pv.play().catch(() => {});
         };
         li.querySelector('.nfo').onclick = (ev) => { ev.stopPropagation(); this.showInfo(e, child); };
+        li.querySelector('.rn').onclick = (ev) => { ev.stopPropagation(); this.rn(child); };
         li.querySelector('.mv2').onclick = (ev) => { ev.stopPropagation(); this.mv(child); };
         li.querySelector('.rm').onclick = (ev) => { ev.stopPropagation(); this.rm(child, false); };
       }
@@ -933,6 +936,19 @@ class HlsDownloader extends HTMLElement {
   }
 
   // перемещение внутри downloads: окно с деревом папок, цель выбирается кликом
+  // переименование = тот же /api/move внутри своего каталога; расширение медиафайла дописываем, если не указали
+  async rn(path) {
+    const old = path.split('/').pop();
+    const name = (prompt('Новое имя', old) || '').trim().replace(/[\\/]/g, '');
+    if (!name || name === old) return;
+    const m = old.match(/\.(mp4|mkv|ts|mp3|m4a|aac|flac|wav|m4v|mov|webm|avi)$/i);
+    const to = path.slice(0, path.length - old.length) + (m && !/\.[a-z0-9]{2,4}$/i.test(name) ? name + m[0] : name);
+    const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from: path, to }) });
+    if (!r.ok) { this.say('Переименование: ' + await r.text(), true); return; }
+    this.ls(this.cur);
+    this.loadDirs();
+  }
+
   async mv(path) {
     this._mvFrom = path;
     this._mvTo = null;
