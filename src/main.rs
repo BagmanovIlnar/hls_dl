@@ -194,6 +194,32 @@ fn apply_name(app: &App, filename: &str, want: &Option<String>) -> Result<String
 }
 
 // ── auth: HTTP Basic на всё; режимы AUTH_MODE=local (users.json+argon2+админка) или ad (LDAP-bind к Samba AD) ──
+// AD-логин из формы → (имя для каталога downloads/<имя>, bind DN). Формы — как в LDAP Manager:
+// «ilnar», «ilnar@home.arpa», «HOME\ilnar», «CN=ilnar,CN=Users,…» — Samba принимает все, голому имени добавляем @домен
+fn ad_login(login: &str, domain: &str) -> (String, String) {
+    if !login.contains(['\\', '@', '=']) {
+        return (login.to_string(), format!("{login}@{domain}"));
+    }
+    // ponytail: для DN имя каталога = значение RDN (CN); при CN ≠ sAMAccountName каталог будет другим
+    let name = login.rsplit_once('\\').map_or(login, |(_, u)| u); // после «HOME\»
+    let name = name.split('@').next().unwrap_or(name); // до «@домена»
+    let name = name.split(',').next().unwrap_or(name); // первый RDN
+    let name = name.split_once('=').map_or(name, |(_, v)| v); // значение «CN=»
+    (name.to_string(), login.to_string())
+}
+
+#[cfg(test)]
+mod ad_login_tests {
+    use super::ad_login;
+    #[test]
+    fn forms() {
+        let d = "HOME.ARPA";
+        assert_eq!(ad_login("ilnar", d), ("ilnar".into(), "ilnar@HOME.ARPA".into()));
+        assert_eq!(ad_login("ilnar@home.arpa", d), ("ilnar".into(), "ilnar@home.arpa".into()));
+        assert_eq!(ad_login("HOME\\ilnar", d), ("ilnar".into(), "HOME\\ilnar".into()));
+        assert_eq!(ad_login("CN=ilnar,CN=Users,DC=home,DC=arpa", d), ("ilnar".into(), "CN=ilnar,CN=Users,DC=home,DC=arpa".into()));
+    }
+}
 #[derive(Clone, PartialEq)]
 enum AuthMode {
     Local,
@@ -303,24 +329,24 @@ impl Auth {
             }
             AuthMode::Ad => {
                 use sha2::{Digest, Sha256};
+                let (name, dn) = ad_login(login, &std::env::var("AD_DOMAIN").unwrap_or_default());
                 let key: String = Sha256::new_with_prefix(format!("{login}:{pass}")).finalize().iter().map(|b| format!("{b:02x}")).collect();
                 if let Some(at) = self.cache.lock().unwrap().get(&key) {
                     if at.elapsed() < std::time::Duration::from_secs(600) {
-                        return Some(UserCtx { login: login.into(), admin: false });
+                        return Some(UserCtx { login: name, admin: false });
                     }
                 }
                 let url = std::env::var("AD_URL").unwrap_or_default();
-                let domain = std::env::var("AD_DOMAIN").unwrap_or_default();
-                let (l, p) = (login.to_string(), pass.to_string());
+                let p = pass.to_string();
                 let ok = tokio::task::spawn_blocking(move || match ldap3::LdapConn::new(&url) {
-                    Ok(mut c) => c.simple_bind(&format!("{l}@{domain}"), &p).map(|r| r.rc).unwrap_or(u32::MAX) == 0, // 0 = ок, 49 = неверные данные
+                    Ok(mut c) => c.simple_bind(&dn, &p).map(|r| r.rc).unwrap_or(u32::MAX) == 0, // 0 = ок, 49 = неверные данные
                     Err(_) => false,
                 })
                 .await
                 .unwrap_or(false);
                 if ok {
                     self.cache.lock().unwrap().insert(key, std::time::Instant::now());
-                    Some(UserCtx { login: login.into(), admin: false })
+                    Some(UserCtx { login: name, admin: false })
                 } else {
                     None
                 }

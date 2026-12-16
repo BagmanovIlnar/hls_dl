@@ -396,7 +396,7 @@ class HlsDownloader extends HTMLElement {
     try { const r = await fetch('/api/me'); if (r.ok) me = await r.json(); } catch {}
     if (!me) {
       // окно входа — такая же область с адресом /login; после входа вернём, откуда пришли
-      this._after = location.pathname + location.search;
+      this._after = location.pathname === '/login' ? '/ph' : location.pathname + location.search; // прямой заход на /login → после входа в приложение, а не снова /login
       history.replaceState({}, '', '/login');
       this.ui.login.hidden = false;
       this.ui.luser.focus();
