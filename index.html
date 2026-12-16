@@ -38,8 +38,8 @@ class HlsDownloader extends HTMLElement {
         button.act { background: #7b6cff; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font: inherit; cursor: pointer; }
         button.act:hover { background: #8d7fff; }
         button.act:disabled { opacity: .4; cursor: default; }
-        button.ghost { background: transparent; border: 1px solid #666; color: #ccc; border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer; }
-        button.ghost:hover { border-color: #999; color: #fff; }
+        .ghost { background: transparent; border: 1px solid #666; color: #ccc; border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer; text-decoration: none; }
+        .ghost:hover { border-color: #999; color: #fff; }
         .toolbar { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; }
         .toolbar .spacer { flex: 1; }
         .hint { color: #666; font-size: 12px; }
@@ -72,9 +72,9 @@ class HlsDownloader extends HTMLElement {
         .tile .ic { font-size: 38px; line-height: 1; }
         .tile .nm { font-size: 12px; color: #ddd; line-height: 1.3; word-break: break-all; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .tile .sz { color: #777; font-size: 11px; }
-        .tile .acts { display: flex; gap: 4px; opacity: 0; transition: opacity .15s; }
+        .tile .acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; max-width: 100%; opacity: 0; transition: opacity .15s; }
         .tile:hover .acts { opacity: 1; }
-        .tile .acts button { padding: 2px 8px; font-size: 12px; }
+        .tile .acts button, .tile .acts a { padding: 2px 8px; font-size: 12px; }
         .settings { max-width: 420px; display: grid; gap: 12px; }
         .info .grid { display: grid; grid-template-columns: 90px 1fr; gap: 6px 10px; text-align: left; align-items: start; }
         .info .grid .k { color: #888; }
@@ -740,7 +740,7 @@ class HlsDownloader extends HTMLElement {
         li.title = e.name;
         li.innerHTML = `<span class="ic">${icon(e.name)}</span><span class="nm">${esc(e.name)}</span><span class="sz">${this.fmtSize(e.size)}</span>
           <span class="acts">
-            <a href="${this.davUrl(child)}" download title="скачать" style="text-decoration:none;align-self:center">⬇</a>
+            <a class="ghost dl" href="${this.davUrl(child)}" download title="скачать">⬇</a>
             <button class="ghost pv2" title="просмотр">▶</button>
             <button class="ghost nfo" title="информация">ℹ</button>
             <button class="ghost rn" title="переименовать">✎</button>
@@ -749,6 +749,7 @@ class HlsDownloader extends HTMLElement {
           </span>`;
         li.onclick = () => li.querySelector('.pv2').click();
         this.dragTile(li, child);
+        li.querySelector('.dl').onclick = (ev) => ev.stopPropagation();
         li.querySelector('.pv2').onclick = (ev) => {
           ev.stopPropagation();
           // ts/mkv браузер не играет — через ремукс-кэш в fMP4 (Range/перемотка)
