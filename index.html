@@ -481,13 +481,14 @@ class HlsDownloader extends HTMLElement {
         const tr = document.createElement('tr');
         tr.dataset.id = j.id;
         if (this[selKey] === j.id) tr.className = 'sel';
-        const errTail = j.error ? ' — ' + String(j.error).slice(0, 90) : '';
+        const errFull = j.error ? ' — ' + j.error : '';
+        const errTail = j.error ? ' — ' + String(j.error).slice(-90) : ''; // причина — в конце вывода ffmpeg
         const active = j.state === 'queued' || j.state === 'running';
         tr.innerHTML = `
           <td class="num">${j.id}</td>
           <td class="url" title="${esc(j.url)}">${esc(j.url)}</td>
           <td class="num">${j.quality ? j.quality + 'p' : 'авто'}</td>
-          <td class="st ${j.paused && active ? 'paused' : j.state}" title="${esc(errTail)}">${j.paused && active ? stTxt.paused : stTxt[j.state] || j.state}${errTail}</td>
+          <td class="st ${j.paused && active ? 'paused' : j.state}" title="${esc(errFull)}">${j.paused && active ? stTxt.paused : stTxt[j.state] || j.state}${errTail}</td>
           <td><div class="bar"><div class="fill ${j.state === 'done' ? 'done' : j.state === 'error' ? 'err' : ''}" style="width:${pct.toFixed(1)}%"></div></div></td>
           <td class="num">${j.state === 'running' && speed ? this.fmtBytes(speed) + '/с' : (j.state === 'done' ? this.fmtSize(j.bytes) : '')}</td>
           <td>${active ? `<button class="ghost pp" title="${j.paused ? 'пуск' : 'пауза'}">${j.paused ? '▶' : '⏸'}</button>` : ''}</td>`;

@@ -1246,6 +1246,9 @@ async fn remux(app: &App, dir: &std::path::Path, id: u64, filename: String, form
     match format {
         Some(f) if ["mp4", "mkv", "ts", "mp3"].contains(&f) => {
             let dst_name = dir.join(format!("hls-{id}.{f}")).to_string_lossy().to_string();
+            if dst_name == filename {
+                return Ok(filename); // fMP4-источник уже hls-N.mp4 (TS → «ts» то же): ffmpeg не редактирует файл «на месте»
+            }
             let (src, dst) = (app.out.join(&filename), app.out.join(&dst_name));
             // aac_adtstoasc: ffmpeg 5.1 без него не ремуксит TS->MP4 (ADTS-заголовки)
             let args: Vec<&str> = if f == "mp3" { vec!["-vn", "-q:a", "2"] } else { vec!["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"] };
