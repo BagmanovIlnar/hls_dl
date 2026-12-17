@@ -548,9 +548,11 @@ class HlsDownloader extends HTMLElement {
           <td class="st ${j.paused && active ? 'paused' : j.state}" title="${esc(errFull)}">${j.paused && active ? stTxt.paused : stTxt[j.state] || j.state}${errTail}</td>
           <td><div class="bar"><div class="fill ${j.state === 'done' ? 'done' : j.state === 'error' ? 'err' : ''}" style="width:${pct.toFixed(1)}%"></div></div></td>
           <td class="num">${j.state === 'running' && speed ? this.fmtBytes(speed) + '/с' : (j.state === 'done' ? this.fmtSize(j.bytes) : '')}</td>
-          <td>${active ? `<button class="ghost pp" title="${j.paused ? 'пуск' : 'пауза'}">${j.paused ? '▶' : '⏸'}</button>` : ''}</td>`;
+          <td>${active ? `<button class="ghost pp" title="${j.paused ? 'пуск' : 'пауза'}">${j.paused ? '▶' : '⏸'}</button>` : j.state === 'error' ? '<button class="ghost rp" title="Повторить загрузку">↻</button>' : ''}</td>`;
         const pp = tr.querySelector('.pp');
         if (pp) pp.addEventListener('click', (e) => { e.stopPropagation(); this.ppJob(j.id); });
+        const rp = tr.querySelector('.rp');
+        if (rp) rp.addEventListener('click', (e) => { e.stopPropagation(); this.retryJob(j.id); });
         tr.addEventListener('click', () => { this[selKey] = (this[selKey] === j.id ? null : j.id); delBtn.disabled = this[selKey] === null; this.poll(); });
         tb.append(tr);
       }
@@ -562,6 +564,12 @@ class HlsDownloader extends HTMLElement {
 
   ppJob(id) { // пауза/пуск одного задания
     fetch('/api/jobs/' + id + '/pause', { method: 'POST' }).then(() => this.poll());
+  }
+
+  async retryJob(id) { // «↻» у ошибки: то же задание снова в очередь
+    const r = await fetch('/api/jobs/' + id + '/retry', { method: 'POST' }).catch(() => null);
+    if (r && r.ok) this.poll();
+    else this.say('Не получилось повторить' + (r && r.status === 409 ? ': задание больше не в ошибке' : ''), true);
   }
 
   delJob2() {

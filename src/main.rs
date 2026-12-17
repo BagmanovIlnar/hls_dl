@@ -2008,13 +2008,9 @@ async fn scheduler(app: App) {
             let app2 = app.clone();
             tokio::spawn(async move {
                 if let Err(e) = run_job(&app2, id, &req, &job).await {
-                    if e == "paused" {
-                        // yt-задание припарковано киллом: вернём задание, планировщик перезапустит после паузы
-                        *job.req.lock().unwrap() = Some(req.clone());
-                        *job.st.lock().unwrap() = JobState::Queued;
-                    } else {
-                        *job.st.lock().unwrap() = JobState::Failed(e);
-                    }
+                    // запрос оставляем: неудавшееся задание можно повторить («↻», yt-dlp продолжит по .part)
+                    *job.req.lock().unwrap() = Some(req);
+                    *job.st.lock().unwrap() = if e == "paused" { JobState::Queued } else { JobState::Failed(e) };
                 }
             });
         }
@@ -2228,6 +2224,32 @@ async fn job_cancel(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Resp
             kill_child(&j);
             StatusCode::NO_CONTENT.into_response()
         }
+        None => (StatusCode::NOT_FOUND, "no such job").into_response(),
+    }
+}
+
+// «↻»: неудавшееся задание — обратно в очередь с тем же запросом (yt-dlp продолжит по .part, HLS качается заново)
+fn requeue(job: &Job) -> bool {
+    if job.req.lock().unwrap().is_none() {
+        return false;
+    }
+    let mut st = job.st.lock().unwrap();
+    if !matches!(&*st, JobState::Failed(_)) {
+        return false;
+    }
+    for a in [&job.done, &job.total, &job.bytes] {
+        a.store(0, Ordering::Relaxed);
+    }
+    job.cancel.store(false, Ordering::Relaxed);
+    job.paused.store(false, Ordering::Relaxed);
+    *st = JobState::Queued;
+    true
+}
+
+async fn job_retry(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Response {
+    match lookup(&app, id) {
+        Some(j) if requeue(&j) => StatusCode::NO_CONTENT.into_response(),
+        Some(_) => (StatusCode::CONFLICT, "повторить можно только неудавшееся задание").into_response(),
         None => (StatusCode::NOT_FOUND, "no such job").into_response(),
     }
 }
@@ -2843,6 +2865,7 @@ async fn main() {
         .route("/api/jobs", get(jobs_list).post(new_job))
         .route("/api/jobs/{id}", get(job_status).delete(job_delete))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
+        .route("/api/jobs/{id}/retry", post(job_retry))
         .route("/api/jobs/{id}/pause", post(job_pause))
         .route("/api/pause_all", post(pause_all))
         .route("/api/jobs/{id}/file", get(job_file))
@@ -2893,6 +2916,31 @@ mod tests {
             assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn requeue_only_failed_job_with_saved_request() {
+        let job = Job {
+            done: AtomicU64::new(5),
+            total: AtomicU64::new(10),
+            bytes: AtomicU64::new(1),
+            cancel: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            child: Mutex::new(None),
+            quality: AtomicU64::new(0),
+            url: Mutex::new(String::new()),
+            st: Mutex::new(JobState::Failed("timed out".into())),
+            req: Mutex::new(None),
+        };
+        assert!(!requeue(&job), "запрос не сохранён — нечего повторять");
+        let req: NewJob = serde_json::from_str(r#"{"url":"https://youtu.be/x"}"#).unwrap();
+        *job.req.lock().unwrap() = Some(req);
+        *job.st.lock().unwrap() = JobState::Running;
+        assert!(!requeue(&job), "идущее задание не трогаем");
+        *job.st.lock().unwrap() = JobState::Failed("timed out".into());
+        assert!(requeue(&job) && matches!(&*job.st.lock().unwrap(), JobState::Queued));
+        assert!(job.done.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed), "счётчики и флаг отмены сброшены");
+        assert!(!requeue(&job), "второй раз — уже в очереди");
     }
 
     #[test]
