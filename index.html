@@ -109,6 +109,12 @@ class HlsDownloader extends HTMLElement {
         .settings label { color: #aaa; }
         .toast { position: fixed; bottom: 16px; right: 16px; background: #2a2a2a; border: 1px solid #444; border-radius: 8px; padding: 10px 16px; z-index: 200; transition: opacity .4s; }
         .toast.err { border-color: #ff7b72; color: #ff9b94; }
+        .upd { position: fixed; top: 12px; right: 12px; z-index: 150; max-width: min(460px, calc(100vw - 24px)); background: #1b1b1b; border: 1px solid #7b6cff; border-radius: 10px; padding: 10px 12px; display: flex; gap: 10px; align-items: center; box-shadow: 0 10px 30px #000a; }
+        .upd .t { flex: 1; min-width: 0; }
+        .upd small { display: block; color: #888; font-size: 12px; }
+        .settings + .settings { margin-top: 22px; border-top: 1px solid #2a2a2a; padding-top: 16px; }
+        .settings h4 { margin: 0; }
+        .hint.err { color: #ff7b72; }
         .mbox.wide { width: min(1000px, 94vw); }
         .scr { max-height: 62vh; overflow: auto; text-align: left; border: 1px solid #2a2a2a; border-radius: 8px; }
         .scr th { position: sticky; top: 0; background: #1b1b1b; z-index: 1; }
@@ -143,6 +149,7 @@ class HlsDownloader extends HTMLElement {
           ul.files { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
           .login { padding: 16px; }
           .lcard { max-width: 100%; box-sizing: border-box; }
+          .upd { top: auto; bottom: 12px; left: 12px; }
         }
         @media (max-width: 480px) { .queue th:nth-child(3), .queue td:nth-child(3) { display: none; } } /* качество */
         @media (hover: none) { .tile .acts { opacity: 1; } } /* тач: кнопки плитки видны всегда, не по наведению */
@@ -250,6 +257,16 @@ class HlsDownloader extends HTMLElement {
           <div><button class="act save" type="button">Сохранить</button> <span class="ok2" style="color:#3fb950"></span></div>
           <span class="hint">Задачи из очереди стартуют, пока активных меньше этого числа. Диапазон 1–8.</span>
         </div>
+        <div class="settings updset">
+          <h4>Обновление</h4>
+          <label for="uru">Репозиторий GitHub</label>
+          <input class="uru" id="uru" type="url" placeholder="https://github.com/BagmanovIlnar/hls_dl" title="Сохраняется при уходе из поля">
+          <div class="row" style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="ghost uchk" type="button">Проверить обновления</button>
+            <button class="act ugo" type="button" hidden>Обновить</button>
+          </div>
+          <span class="hint ust"></span>
+        </div>
       </section>
       </main>
       </div>
@@ -316,7 +333,8 @@ class HlsDownloader extends HTMLElement {
           <button class="act lgo" type="button">Войти</button>
         </div>
       </div>
-      <div class="toast" hidden></div>`;
+      <div class="toast" hidden></div>
+      <div class="upd" hidden><span class="t"></span><button class="act ugo2" type="button">Обновить</button><button class="ghost ux" type="button" title="скрыть до следующего захода">✕</button></div>`;
 
     const $ = (c) => s.querySelector(c);
     this.ui = {
@@ -332,6 +350,7 @@ class HlsDownloader extends HTMLElement {
       par: $('.par'), save: $('.save'), ok2: $('.ok2'),
       actor: $('.actor'), actm: $('.actm'), saurl: $('.actm .aurl'), sdir: $('.actm .dir'), sfmt: $('.actm .grid .fmt'), sq: $('.actm .grid .q'), sst: $('.actm .st2'), sscr: $('.actm .scr'), stb: $('.actm tbody'), sall: $('.actm .all'), scancel: $('.actm .cancel'), sok: $('.actm .ok'),
       toast: $('.toast'),
+      upd: $('.upd'), uru: $('.uru'), uchk: $('.uchk'), ust: $('.ust'), ugo: $('.ugo'), ugo2: $('.ugo2'), ux: $('.ux'),
       login: $('.login'), luser: $('.luser'), lpass: $('.lpass'), lgo: $('.lgo'), lerr: $('.lerr'), out: $('.out'),
     };
     this.root = s;
@@ -374,6 +393,11 @@ class HlsDownloader extends HTMLElement {
     this.ui.pall.addEventListener('click', () => this.pauseAll());
     this.ui.pall2.addEventListener('click', () => this.pauseAll());
     this.ui.save.addEventListener('click', () => this.saveSettings());
+    this.ui.uchk.addEventListener('click', () => this.updateCheck(true));
+    this.ui.ugo.addEventListener('click', () => this.updateApply());
+    this.ui.ugo2.addEventListener('click', () => this.updateApply());
+    this.ui.ux.addEventListener('click', () => (this.ui.upd.hidden = true));
+    this.ui.uru.addEventListener('change', () => this.saveUpdateUrl());
     this.ui.utb.addEventListener('click', (e) => {
       const b = e.target.closest('button');
       if (b) this.openUser(b.dataset.a);
@@ -446,6 +470,7 @@ class HlsDownloader extends HTMLElement {
     // History API: адрес = рабочая область (/ph /files?dir=… /set /users), назад/вперёд работают
     window.addEventListener('popstate', () => this.route());
     this.route(true);
+    if (me.admin && !sessionStorage.getItem('hls_upd')) { sessionStorage.setItem('hls_upd', '1'); this.updateCheck(false); } // проверка обновления — раз за заход
   }
 
   // применяем текущий адрес без записи в историю
@@ -1093,7 +1118,68 @@ class HlsDownloader extends HTMLElement {
     this.loadDirs();
   }
 
-  // каталоги для селекта «куда скачать» (глубина ≤3)
+  // ---------- обновление: последний релиз GitHub (CI собирает бинарник на каждый push в main) ----------
+  // новизна: сборка из CI знает свой коммит (sha) → сравниваем с тегом релиза; docker-сборка без sha → по времени
+  updateAvailable(rel) {
+    const v = this._ver || {};
+    return v.sha ? !v.sha.startsWith(rel.tag) : Date.parse(rel.published_at) / 1000 > (v.built || 0);
+  }
+
+  async updateCheck(manual) {
+    const ust = this.ui.ust;
+    if (manual) { ust.classList.remove('err'); ust.textContent = 'Проверяю…'; }
+    const [vr, cr] = await Promise.all([fetch('/api/version'), fetch('/api/update/check')]);
+    this._ver = vr.ok ? await vr.json() : {};
+    if (!cr.ok) { if (manual) { ust.classList.add('err'); ust.textContent = 'Не удалось проверить: ' + (await cr.text()).slice(0, 200); } return; }
+    const rel = (await cr.json()).release;
+    if (!rel || !rel.tag) { if (manual) { ust.classList.add('err'); ust.textContent = 'В репозитории нет релизов'; } return; }
+    this._upd = rel;
+    const built = this._ver.built ? new Date(this._ver.built * 1000).toLocaleString() : '?';
+    if (!this.updateAvailable(rel)) {
+      if (manual) ust.textContent = 'Актуальная версия' + (this._ver.sha ? ` (${this._ver.sha.slice(0, 7)})` : '') + ` — сборка от ${built}`;
+      this.ui.ugo.hidden = true;
+      this.ui.upd.hidden = true;
+      return;
+    }
+    const html = `Новая версия: <a href="${esc(rel.page)}" target="_blank" rel="noopener">${esc(rel.tag)}</a>${rel.name ? ' — ' + esc(rel.name) : ''}<small>${rel.published_at ? new Date(rel.published_at).toLocaleString() : ''} · установлена сборка от ${built}</small>`;
+    ust.innerHTML = html;
+    this.ui.ugo.hidden = false;
+    this.ui.upd.querySelector('.t').innerHTML = html;
+    this.ui.upd.hidden = false;
+  }
+
+  async saveUpdateUrl() {
+    const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ update_url: this.ui.uru.value.trim() }) }).catch(() => null);
+    if (!r || !r.ok) { this.say('Ссылка не сохранилась: ' + (r ? (await r.text()).slice(0, 120) : 'нет связи'), true); return; }
+    this.say('Ссылка сохранена');
+  }
+
+  async updateApply() {
+    if (!this._upd || !confirm('Обновить сейчас? Сервис перезапустится, активные загрузки прерватся.')) return;
+    const built = (this._ver || {}).built, tag = this._upd.tag;
+    for (const b of [this.ui.ugo, this.ui.ugo2]) b.disabled = true;
+    this.ui.upd.hidden = false;
+    this.ui.upd.querySelector('.t').textContent = 'Обновление… сервис перезапустится';
+    this.ui.ust.textContent = 'Скачиваю и устанавливаю…';
+    const r = await fetch('/api/update/apply', { method: 'POST' }).catch(() => null);
+    if (!r || !r.ok) {
+      const why = r ? await r.text() : 'нет связи с сервером';
+      this.ui.ust.textContent = 'Не получилось: ' + why.slice(0, 200);
+      this.ui.upd.hidden = true;
+      for (const b of [this.ui.ugo, this.ui.ugo2]) b.disabled = false;
+      return;
+    }
+    // ждём перезапуска: снова отвечает уже другая сборка → перезагрузить страницу
+    const t0 = Date.now();
+    const poll = async () => {
+      const v = await fetch('/api/version').then((x) => x.json()).catch(() => null);
+      if (v && (v.built !== built || v.sha.startsWith(tag))) { location.reload(); return; }
+      if (Date.now() - t0 > 240000) { this.ui.ust.textContent = 'Не дождался перезапуска — смотри docker logs service_hls_dl'; this.ui.upd.hidden = true; return; }
+      setTimeout(poll, 3000);
+    };
+    setTimeout(poll, 3000);
+  }
+  // каталогы для селекта «куда скачать» (глубина ≤3)
   async loadDirs() {
     const dirs = [];
     const walk = async (p, d) => {
@@ -1129,6 +1215,7 @@ class HlsDownloader extends HTMLElement {
     try {
       const j = await (await fetch('/api/settings')).json();
       this.ui.par.value = j.parallel;
+      this.ui.uru.value = j.update_url || 'https://github.com/BagmanovIlnar/hls_dl';
     } catch { this.ui.par.value = 2; }
   }
 

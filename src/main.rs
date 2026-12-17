@@ -2070,19 +2070,155 @@ fn kill_child(job: &Arc<Job>) {
     }
 }
 
-// настройка «одновременных загрузок»: AtomicUsize + файл рядом с загрузками
+// настройка «одновременных загрузок»: AtomicUsize + файл рядом с загрузками; update_url — репозиторий для «Обновления»
+const UPDATE_URL_DEFAULT: &str = "https://github.com/BagmanovIlnar/hls_dl";
+const UPDATE_ASSET: &str = "hls-dl-x86_64-unknown-linux-musl"; // единственная архитектура, под которую CI собирает статический бинарник
+
+fn update_url(app: &App) -> String {
+    app.db.lock().unwrap().query_row("SELECT v FROM settings WHERE k = 'update_url'", [], |r| r.get::<_, String>(0)).unwrap_or_else(|_| UPDATE_URL_DEFAULT.to_string())
+}
+
+// https://github.com/<владелец>/<репозиторий>[.git][/…] → (владелец, репозиторий)
+fn gh_repo(url: &str) -> Option<(String, String)> {
+    let rest = url.trim().trim_end_matches('/').trim_end_matches(".git").strip_prefix("https://github.com/")?;
+    let mut it = rest.split('/');
+    Some((it.next()?.to_string(), it.next()?.to_string()))
+}
+
 async fn settings_get(State(app): State<App>) -> Response {
-    Json(json!({ "parallel": app.parallel.load(Ordering::Relaxed) })).into_response()
+    Json(json!({ "parallel": app.parallel.load(Ordering::Relaxed), "update_url": update_url(&app) })).into_response()
 }
 
 async fn settings_set(State(app): State<App>, Json(req): Json<serde_json::Value>) -> Response {
-    let Some(n) = req.get("parallel").and_then(|v| v.as_u64()) else {
-        return (StatusCode::BAD_REQUEST, "нужно { 'parallel': N }").into_response();
+    let mut resp = json!({});
+    if let Some(n) = req.get("parallel").and_then(|v| v.as_u64()) {
+        let n = n.clamp(1, 8) as usize;
+        app.parallel.store(n, Ordering::Relaxed);
+        let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('parallel', ?1)", [n.to_string()]); // переживает рестарт
+        resp["parallel"] = json!(n);
+    }
+    if let Some(u) = req.get("update_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        if gh_repo(u).is_none() {
+            return (StatusCode::BAD_REQUEST, "ссылка на репозиторий — вида https://github.com/<владелец>/<репозиторий>").into_response();
+        }
+        let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('update_url', ?1)", [u]);
+        resp["update_url"] = json!(u);
+    }
+    if resp.as_object().is_some_and(|o| o.is_empty()) {
+        return (StatusCode::BAD_REQUEST, "нужно { 'parallel': N } и/или { 'update_url': 'https://github.com/…' }").into_response();
+    }
+    Json(resp).into_response()
+}
+
+// ---------- обновление из браузера: последний релиз GitHub (CI собирает бинарник на каждый push в main) ----------
+fn version_json() -> serde_json::Value {
+    json!({ "built": env!("BUILD_TIME").parse::<u64>().unwrap_or(0), "sha": env!("BUILD_SHA"), "asset": UPDATE_ASSET })
+}
+
+async fn version() -> Response {
+    Json(version_json()).into_response()
+}
+
+// последний релиз; ошибка GitHub → 502 с текстом (в интерфейсе видно причину)
+async fn latest_release(client: &reqwest::Client, url: &str) -> Result<serde_json::Value, Response> {
+    let Some((o, r)) = gh_repo(url) else {
+        return Err((StatusCode::BAD_REQUEST, format!("не понял ссылку репозитория: {url}")).into_response());
     };
-    let n = n.clamp(1, 8) as usize;
-    app.parallel.store(n, Ordering::Relaxed);
-    let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('parallel', ?1)", [n.to_string()]); // переживает рестарт
-    Json(json!({ "parallel": n })).into_response()
+    let res = client
+        .get(format!("https://api.github.com/repos/{o}/{r}/releases/latest"))
+        .header(reqwest::header::USER_AGENT, "hls-dl")
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("GitHub недоступен: {e}")).into_response())?;
+    let st = res.status();
+    if !st.is_success() {
+        let t = res.text().await.unwrap_or_default();
+        let t: String = t.chars().take(300).collect();
+        return Err((StatusCode::BAD_GATEWAY, format!("GitHub {st}: {t}")).into_response());
+    }
+    let body = res.bytes().await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("GitHub: {e}")).into_response())?;
+    Ok(serde_json::from_slice(&body).unwrap_or_default())
+}
+
+async fn update_check(State(app): State<App>, Extension(ctx): Extension<UserCtx>) -> Response {
+    if let Err(r) = need_admin(&ctx) {
+        return r;
+    }
+    let url = update_url(&app);
+    match latest_release(&app.client, &url).await {
+        Ok(j) => Json(json!({ "url": url, "version": version_json(), "release": {
+            "tag": j["tag_name"], "name": j["name"], "published_at": j["published_at"], "page": j["html_url"],
+            "assets": j["assets"].as_array().map(|a| a.iter().map(|x| json!({ "name": x["name"], "size": x["size"], "url": x["browser_download_url"] })).collect::<Vec<_>>()).unwrap_or_default() } })).into_response(),
+        Err(r) => r,
+    }
+}
+
+// скачивает бинарник последнего релиза, сверяет sha256, подменяет свой файл и через полторы секунды выходит — рестарт-политика контейнера поднимает новую версию
+async fn update_apply(State(app): State<App>, Extension(ctx): Extension<UserCtx>) -> Response {
+    if let Err(r) = need_admin(&ctx) {
+        return r;
+    }
+    let url = update_url(&app);
+    let j = match latest_release(&app.client, &url).await {
+        Ok(j) => j,
+        Err(r) => return r,
+    };
+    let asset = |name: &str| j["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == name)).map(|x| (x["browser_download_url"].as_str().unwrap_or("").to_string(), x["size"].as_u64().unwrap_or(0)));
+    let Some((bin_url, bin_size)) = asset(UPDATE_ASSET) else {
+        return (StatusCode::BAD_GATEWAY, format!("в последнем релизе нет {UPDATE_ASSET}")).into_response();
+    };
+    let Some((sum_url, _)) = asset(&format!("{UPDATE_ASSET}.sha256")) else {
+        return (StatusCode::BAD_GATEWAY, format!("в последнем релизе нет {UPDATE_ASSET}.sha256")).into_response();
+    };
+    let get = |u: &str| app.client.get(u).header(reqwest::header::USER_AGENT, "hls-dl").timeout(std::time::Duration::from_secs(600)).send();
+    let bin = match get(&bin_url).await {
+        Ok(r) if r.status().is_success() => r.bytes().await.unwrap_or_default(),
+        Ok(r) => return (StatusCode::BAD_GATEWAY, format!("файл {UPDATE_ASSET}: GitHub {}", r.status())).into_response(),
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("файл {UPDATE_ASSET}: {e}")).into_response(),
+    };
+    if bin.len() as u64 != bin_size {
+        return (StatusCode::BAD_GATEWAY, format!("файл {UPDATE_ASSET}: скачалось {} байт вместо {bin_size}", bin.len())).into_response();
+    }
+    let want = match get(&sum_url).await {
+        Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+        _ => return (StatusCode::BAD_GATEWAY, "не получил sha256".to_string()).into_response(),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("путь к своему бинарнику: {e}")).into_response(),
+    };
+    if let Err(e) = install(bin.to_vec(), &want, &exe) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+    }
+    println!("update: установлен релиз {} ({} байт) — перезапуск", j["tag_name"].as_str().unwrap_or("?"), bin_size);
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        std::process::exit(0);
+    });
+    Json(json!({ "ok": true, "tag": j["tag_name"] })).into_response()
+}
+
+// пишет <бинарник>.new, проверяет sha256 (файл вида «<hex>  <имя>»), переименовывает поверх работающего файла
+fn install(bin: Vec<u8>, sha256_line: &str, exe: &std::path::Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let sum: String = Sha256::digest(&bin).iter().map(|b| format!("{b:02x}")).collect();
+    let want = sha256_line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if want != sum {
+        return Err(format!("sha256 не совпал: ожидался {want}, получен {sum}"));
+    }
+    let tmp = exe.with_extension("new");
+    std::fs::write(&tmp, &bin).map_err(|e| format!("запись {}: {e}", tmp.display()))?;
+    let mut p = std::fs::metadata(&tmp).map_err(|e| e.to_string())?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.set_mode(0o755);
+    }
+    std::fs::set_permissions(&tmp, p).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &exe).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("заменить {}: {e}", exe.display())
+    })
 }
 
 async fn job_cancel(State(app): State<App>, AxumPath(id): AxumPath<u64>) -> Response {
@@ -2701,6 +2837,9 @@ async fn main() {
         .route("/api/probe", post(probe))
         .route("/api/actor", post(actor_videos))
         .route("/api/settings", get(settings_get).post(settings_set))
+        .route("/api/version", get(version))
+        .route("/api/update/check", get(update_check))
+        .route("/api/update/apply", post(update_apply))
         .route("/api/jobs", get(jobs_list).post(new_job))
         .route("/api/jobs/{id}", get(job_status).delete(job_delete))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
@@ -2722,6 +2861,39 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gh_repo_parses_owner_and_repo() {
+        let (o, r) = gh_repo("https://github.com/BagmanovIlnar/hls_dl").unwrap();
+        assert_eq!((o.as_str(), r.as_str()), ("BagmanovIlnar", "hls_dl"));
+        assert_eq!(gh_repo(" https://github.com/a/b.git/ "), Some(("a".into(), "b".into())));
+        assert_eq!(gh_repo("https://gitlab.com/a/b"), None);
+        assert_eq!(gh_repo("https://github.com/a"), None);
+    }
+
+    #[test]
+    fn install_replaces_binary_only_with_matching_sha256() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("hls-dl-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("hls-dl");
+        std::fs::write(&exe, b"old").unwrap();
+        let bin = b"new binary".to_vec();
+        let sum: String = Sha256::digest(&bin).iter().map(|b| format!("{b:02x}")).collect();
+        let line = format!("{sum}  hls-dl-x86_64-unknown-linux-musl\n");
+        assert!(install(bin.clone(), "0000  x", &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old", "при неверной сумме файл не тронут");
+        assert!(!dir.join("hls-dl.new").exists());
+        install(bin.clone(), &line, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), bin, "переименован поверх");
+        assert!(!dir.join("hls-dl.new").exists(), "временный файл не остался");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn quality_is_a_cap_not_exact_height() {
