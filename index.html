@@ -48,13 +48,13 @@ class HlsDownloader extends HTMLElement {
         td { padding: 8px; border-bottom: 1px solid #222; vertical-align: middle; }
         tr.sel td { background: #232135; }
         tr { cursor: pointer; }
-        td .url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        td.url { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .bar { width: 160px; height: 8px; background: #1e1e1e; border-radius: 4px; overflow: hidden; }
         .fill { height: 100%; width: 0; background: #7b6cff; transition: width .3s; }
         .fill.done { background: #3fb950; }
         .fill.err { background: #ff7b72; }
         td.num { font-variant-numeric: tabular-nums; color: #aaa; white-space: nowrap; }
-        .st { white-space: nowrap; }
+        .st { white-space: normal; max-width: 46vw; overflow-wrap: anywhere; } /* длинная ошибка переносится, а не растягивает таблицу */
         .st.queued { color: #888; } .st.running { color: #7b6cff; } .st.paused { color: #d29922; } .st.done { color: #3fb950; } .st.error { color: #ff7b72; }
         .modal { position: fixed; inset: 0; background: rgba(0,0,0,.82); z-index: 100; display: flex; align-items: center; justify-content: center; }
         .mbox { background: #1b1b1b; border: 1px solid #333; border-radius: 10px; padding: 18px; width: min(560px, 92vw); box-sizing: border-box; display: grid; gap: 10px; text-align: center; }
@@ -114,6 +114,38 @@ class HlsDownloader extends HTMLElement {
         .scr th { position: sticky; top: 0; background: #1b1b1b; z-index: 1; }
         .agrid input.nm { width: 100%; min-width: 320px; box-sizing: border-box; }
         .agrid select { width: 100%; }
+        /* ---------- мобильная вёрстка: сайдбар → панель сверху, таблица и формы сжимаются ---------- */
+        @media (max-width: 760px) {
+          .app { flex-direction: column; }
+          aside { width: auto; flex-direction: row; flex-wrap: wrap; align-items: center; padding: 6px 8px; border-right: 0; border-bottom: 1px solid #2a2a2a; }
+          aside .brand { display: none; }
+          aside button { width: auto; white-space: nowrap; padding: 8px 10px; }
+          aside .sub { display: flex; }
+          aside .sub button { margin-left: 0; width: auto; }
+          aside .out { margin: 0 0 0 auto; position: static; }
+          main { padding: 12px 10px; }
+          input, select { font-size: 16px; } /* иначе iOS масштабирует страницу при фокусе */
+          .toolbar, .pg-files .row { flex-wrap: wrap; gap: 8px; }
+          .toolbar .hint { display: none; }
+          button.act, button.ghost { padding: 8px 10px; }
+          th, td { padding: 6px 4px; }
+          .queue th:nth-child(1), .queue td:nth-child(1), .queue th:nth-child(6), .queue td:nth-child(6) { display: none; } /* ID и скорость */
+          td.url { max-width: 32vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* полная ссылка — в title */
+          td .bar { width: 80px; }
+          .st { max-width: 40vw; }
+          .modal { align-items: safe center; overflow-y: auto; padding: 10px 0; }
+          .mbox { padding: 14px; }
+          .mbox .grid, .mbox .grid.two { grid-template-columns: 1fr; }
+          .grid.two input, .grid.two .dir { grid-column: auto; }
+          .agrid { min-width: 560px; } /* таблица «все видео актера» на телефоне прокручивается внутри .scr */
+          .mfoot { flex-wrap: wrap; }
+          .mfoot .st2 { flex-basis: 100%; }
+          ul.files { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
+          .login { padding: 16px; }
+          .lcard { max-width: 100%; box-sizing: border-box; }
+        }
+        @media (max-width: 480px) { .queue th:nth-child(3), .queue td:nth-child(3) { display: none; } } /* качество */
+        @media (hover: none) { .tile .acts { opacity: 1; } } /* тач: кнопки плитки видны всегда, не по наведению */
         [hidden] { display: none !important; }
       </style>
       <div class="app">
@@ -524,7 +556,7 @@ class HlsDownloader extends HTMLElement {
     this.root.querySelector('.atitle').textContent = yt ? 'Новая закачка — YouTube' : 'Новая закачка — Pornhub';
     this.ui.aurl.placeholder = yt ? 'https://www.youtube.com/watch?v=…' : 'https://rt.pornhub.com/view_video.php?viewkey=…';
     this.ui.aurl.value = '';
-    this.ui.aq.textContent = '<option value="">Авто (лучшее)</option>';
+    this.ui.aq.innerHTML = '<option value="">Авто (лучшее)</option>';
     this.ui.afmt.selectedIndex = 0;
     this.ui.adir.selectedIndex = 0;
     this.ui.aname.value = '';
