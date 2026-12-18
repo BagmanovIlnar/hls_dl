@@ -208,6 +208,31 @@ fn ad_login(login: &str, domain: &str) -> (String, String) {
     (name.to_string(), login.to_string())
 }
 
+/// HOME.ARPA → DC=HOME,DC=arpa: база поиска в AD по имени домена
+fn domain_base(domain: &str) -> String {
+    domain.split('.').filter(|l| !l.is_empty()).map(|l| format!("DC={l}")).collect::<Vec<_>>().join(",")
+}
+
+/// член ли записи (её memberOf) группы с таким именем: группа сравнивается по первому RDN («CN=Domain Admins,CN=Users,…»), без учёта регистра
+fn in_group(member_of: &[String], group: &str) -> bool {
+    let cn = format!("cn={}", group.trim().to_ascii_lowercase());
+    member_of.iter().any(|g| g.split(',').next().unwrap_or("").trim().to_ascii_lowercase() == cn)
+}
+
+/// пользователь с таким учётным именем — член группы? запись ищем по sAMAccountName от базы домена (вход бывает по UPN, своего DN мы не знаем)
+fn ad_in_group(c: &mut ldap3::LdapConn, name: &str, group: &str) -> bool {
+    use ldap3::{Scope, SearchEntry};
+    if name.is_empty() || name.contains(['*', '(', ')', '\\', '\0']) {
+        return false; // странное имя — фильтр не строим
+    }
+    let Ok(rs) = c.search(&domain_base(&std::env::var("AD_DOMAIN").unwrap_or_default()), Scope::Subtree, &format!("(sAMAccountName={name})"), vec!["memberOf"]) else {
+        return false;
+    };
+    // своей записи может не быть или memberOf пуст — это «не админ», а не сбой
+    let groups = rs.success().map(|(es, _)| es.into_iter().next().map(|e| SearchEntry::construct(e).attrs.remove("memberOf").unwrap_or_default()).unwrap_or_default()).unwrap_or_default();
+    in_group(&groups, group)
+}
+
 #[cfg(test)]
 mod ad_login_tests {
     use super::ad_login;
@@ -240,7 +265,7 @@ struct Auth {
     mode: AuthMode,
     users: Arc<Mutex<Vec<UserRec>>>,
     db: Arc<Mutex<rusqlite::Connection>>,
-    cache: Arc<Mutex<HashMap<String, std::time::Instant>>>, // ad: sha256(login:pass) → время ок-проверки, TTL
+    cache: Arc<Mutex<HashMap<String, (std::time::Instant, bool)>>>, // ad: sha256(login:pass) → (время ок-проверки, администратор), TTL
     sessions: Arc<Mutex<HashMap<String, (UserCtx, std::time::Instant)>>>, // sid → (кто, последний визит), TTL 7 дней
 }
 
@@ -331,22 +356,27 @@ impl Auth {
                 use sha2::{Digest, Sha256};
                 let (name, dn) = ad_login(login, &std::env::var("AD_DOMAIN").unwrap_or_default());
                 let key: String = Sha256::new_with_prefix(format!("{login}:{pass}")).finalize().iter().map(|b| format!("{b:02x}")).collect();
-                if let Some(at) = self.cache.lock().unwrap().get(&key) {
+                if let Some((at, admin)) = self.cache.lock().unwrap().get(&key) {
                     if at.elapsed() < std::time::Duration::from_secs(600) {
-                        return Some(UserCtx { login: name, admin: false });
+                        return Some(UserCtx { login: name, admin: *admin });
                     }
                 }
+                // bind от лица пользователя; администратор — член группы ADMIN_GROUP (по умолчанию «Domain Admins»), как в LDAP Manager
+                let group = std::env::var("ADMIN_GROUP").unwrap_or_else(|_| "Domain Admins".into());
                 let url = std::env::var("AD_URL").unwrap_or_default();
-                let p = pass.to_string();
-                let ok = tokio::task::spawn_blocking(move || match ldap3::LdapConn::new(&url) {
-                    Ok(mut c) => c.simple_bind(&dn, &p).map(|r| r.rc).unwrap_or(u32::MAX) == 0, // 0 = ок, 49 = неверные данные
-                    Err(_) => false,
+                let (p, n) = (pass.to_string(), name.clone());
+                let (ok, admin) = tokio::task::spawn_blocking(move || match ldap3::LdapConn::new(&url) {
+                    Ok(mut c) => {
+                        let ok = c.simple_bind(&dn, &p).map(|r| r.rc).unwrap_or(u32::MAX) == 0; // 0 = ок, 49 = неверные данные
+                        (ok, ok && ad_in_group(&mut c, &n, &group))
+                    }
+                    Err(_) => (false, false),
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or((false, false));
                 if ok {
-                    self.cache.lock().unwrap().insert(key, std::time::Instant::now());
-                    Some(UserCtx { login: name, admin: false })
+                    self.cache.lock().unwrap().insert(key, (std::time::Instant::now(), admin));
+                    Some(UserCtx { login: name, admin })
                 } else {
                     None
                 }
@@ -2066,13 +2096,10 @@ fn kill_child(job: &Arc<Job>) {
     }
 }
 
-// настройка «одновременных загрузок»: AtomicUsize + файл рядом с загрузками; update_url — репозиторий для «Обновления»
-const UPDATE_URL_DEFAULT: &str = "https://github.com/BagmanovIlnar/hls_dl";
+// настройка «одновременных загрузок»: AtomicUsize + файл рядом с загрузками
+// репозиторий «Обновления» — константа, а не настройка: «Обновить» ставит любой бинарник из указанного репозитория, и правом раздавать эту ссылку через интерфейс никто не должен обладать
+const UPDATE_URL: &str = "https://github.com/BagmanovIlnar/hls_dl";
 const UPDATE_ASSET: &str = "hls-dl-x86_64-unknown-linux-musl"; // единственная архитектура, под которую CI собирает статический бинарник
-
-fn update_url(app: &App) -> String {
-    app.db.lock().unwrap().query_row("SELECT v FROM settings WHERE k = 'update_url'", [], |r| r.get::<_, String>(0)).unwrap_or_else(|_| UPDATE_URL_DEFAULT.to_string())
-}
 
 // https://github.com/<владелец>/<репозиторий>[.git][/…] → (владелец, репозиторий)
 fn gh_repo(url: &str) -> Option<(String, String)> {
@@ -2082,7 +2109,7 @@ fn gh_repo(url: &str) -> Option<(String, String)> {
 }
 
 async fn settings_get(State(app): State<App>) -> Response {
-    Json(json!({ "parallel": app.parallel.load(Ordering::Relaxed), "update_url": update_url(&app) })).into_response()
+    Json(json!({ "parallel": app.parallel.load(Ordering::Relaxed) })).into_response()
 }
 
 async fn settings_set(State(app): State<App>, Json(req): Json<serde_json::Value>) -> Response {
@@ -2093,22 +2120,15 @@ async fn settings_set(State(app): State<App>, Json(req): Json<serde_json::Value>
         let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('parallel', ?1)", [n.to_string()]); // переживает рестарт
         resp["parallel"] = json!(n);
     }
-    if let Some(u) = req.get("update_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        if gh_repo(u).is_none() {
-            return (StatusCode::BAD_REQUEST, "ссылка на репозиторий — вида https://github.com/<владелец>/<репозиторий>").into_response();
-        }
-        let _ = app.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES ('update_url', ?1)", [u]);
-        resp["update_url"] = json!(u);
-    }
     if resp.as_object().is_some_and(|o| o.is_empty()) {
-        return (StatusCode::BAD_REQUEST, "нужно { 'parallel': N } и/или { 'update_url': 'https://github.com/…' }").into_response();
+        return (StatusCode::BAD_REQUEST, "нужно { 'parallel': N }").into_response();
     }
     Json(resp).into_response()
 }
 
 // ---------- обновление из браузера: последний релиз GitHub (CI собирает бинарник на каждый push в main) ----------
 fn version_json() -> serde_json::Value {
-    json!({ "built": env!("BUILD_TIME").parse::<u64>().unwrap_or(0), "sha": env!("BUILD_SHA"), "asset": UPDATE_ASSET })
+    json!({ "built": env!("BUILD_TIME").parse::<u64>().unwrap_or(0), "sha": env!("BUILD_SHA"), "url": UPDATE_URL, "asset": UPDATE_ASSET })
 }
 
 async fn version() -> Response {
@@ -2140,8 +2160,8 @@ async fn update_check(State(app): State<App>, Extension(ctx): Extension<UserCtx>
     if let Err(r) = need_admin(&ctx) {
         return r;
     }
-    let url = update_url(&app);
-    match latest_release(&app.client, &url).await {
+    let url = UPDATE_URL;
+    match latest_release(&app.client, url).await {
         Ok(j) => Json(json!({ "url": url, "version": version_json(), "release": {
             "tag": j["tag_name"], "name": j["name"], "published_at": j["published_at"], "page": j["html_url"],
             "assets": j["assets"].as_array().map(|a| a.iter().map(|x| json!({ "name": x["name"], "size": x["size"], "url": x["browser_download_url"] })).collect::<Vec<_>>()).unwrap_or_default() } })).into_response(),
@@ -2154,8 +2174,7 @@ async fn update_apply(State(app): State<App>, Extension(ctx): Extension<UserCtx>
     if let Err(r) = need_admin(&ctx) {
         return r;
     }
-    let url = update_url(&app);
-    let j = match latest_release(&app.client, &url).await {
+    let j = match latest_release(&app.client, UPDATE_URL).await {
         Ok(j) => j,
         Err(r) => return r,
     };
@@ -2884,6 +2903,17 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ad_admin_group_helpers() {
+        assert_eq!(domain_base("HOME.ARPA"), "DC=HOME,DC=ARPA");
+        assert_eq!(domain_base(""), "");
+        let m = vec!["CN=Domain Users,CN=Users,DC=home,DC=arpa".to_string(), "cn=domain admins,CN=Users,DC=home,DC=arpa".to_string()];
+        assert!(in_group(&m, "Domain Admins"), "первый RDN, без учёта регистра");
+        assert!(!in_group(&m[..1], "Domain Admins"), "не член");
+        assert!(!in_group(&m, "Admin"), "часть имени — не совпадение");
+        assert!(!in_group(&[], "Domain Admins"), "нет memberOf — не админ");
+    }
 
     #[test]
     fn gh_repo_parses_owner_and_repo() {

@@ -257,10 +257,10 @@ class HlsDownloader extends HTMLElement {
           <div><button class="act save" type="button">Сохранить</button> <span class="ok2" style="color:#3fb950"></span></div>
           <span class="hint">Задачи из очереди стартуют, пока активных меньше этого числа. Диапазон 1–8.</span>
         </div>
-        <div class="settings updset">
+        <div class="settings updset" hidden>
           <h4>Обновление</h4>
-          <label for="uru">Репозиторий GitHub</label>
-          <input class="uru" id="uru" type="url" placeholder="https://github.com/BagmanovIlnar/hls_dl" title="Сохраняется при уходе из поля">
+          <label>Репозиторий GitHub</label>
+          <div><a href="https://github.com/BagmanovIlnar/hls_dl" target="_blank" rel="noopener">BagmanovIlnar/hls_dl</a></div>
           <div class="row" style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="ghost uchk" type="button">Проверить обновления</button>
             <button class="act ugo" type="button" hidden>Обновить</button>
@@ -350,7 +350,7 @@ class HlsDownloader extends HTMLElement {
       par: $('.par'), save: $('.save'), ok2: $('.ok2'),
       actor: $('.actor'), actm: $('.actm'), saurl: $('.actm .aurl'), sdir: $('.actm .dir'), sfmt: $('.actm .grid .fmt'), sq: $('.actm .grid .q'), sst: $('.actm .st2'), sscr: $('.actm .scr'), stb: $('.actm tbody'), sall: $('.actm .all'), scancel: $('.actm .cancel'), sok: $('.actm .ok'),
       toast: $('.toast'),
-      upd: $('.upd'), uru: $('.uru'), uchk: $('.uchk'), ust: $('.ust'), ugo: $('.ugo'), ugo2: $('.ugo2'), ux: $('.ux'),
+      upd: $('.upd'), updset: $('.updset'), uchk: $('.uchk'), ust: $('.ust'), ugo: $('.ugo'), ugo2: $('.ugo2'), ux: $('.ux'),
       login: $('.login'), luser: $('.luser'), lpass: $('.lpass'), lgo: $('.lgo'), lerr: $('.lerr'), out: $('.out'),
     };
     this.root = s;
@@ -397,7 +397,6 @@ class HlsDownloader extends HTMLElement {
     this.ui.ugo.addEventListener('click', () => this.updateApply());
     this.ui.ugo2.addEventListener('click', () => this.updateApply());
     this.ui.ux.addEventListener('click', () => (this.ui.upd.hidden = true));
-    this.ui.uru.addEventListener('change', () => this.saveUpdateUrl());
     this.ui.utb.addEventListener('click', (e) => {
       const b = e.target.closest('button');
       if (b) this.openUser(b.dataset.a);
@@ -467,6 +466,7 @@ class HlsDownloader extends HTMLElement {
     this.poll();
     this.loadDirs();
     if (me.admin && me.mode === 'local') this.ui.navu.hidden = false; // админка видна только админам
+    this.ui.updset.hidden = !me.admin; // «Обновление» — только администраторам (в AD — «Domain Admins»): остальным API отвечает 403
     // History API: адрес = рабочая область (/ph /files?dir=… /set /users), назад/вперёд работают
     window.addEventListener('popstate', () => this.route());
     this.route(true);
@@ -1156,12 +1156,6 @@ class HlsDownloader extends HTMLElement {
     this.ui.upd.hidden = false;
   }
 
-  async saveUpdateUrl() {
-    const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ update_url: this.ui.uru.value.trim() }) }).catch(() => null);
-    if (!r || !r.ok) { this.say('Ссылка не сохранилась: ' + (r ? (await r.text()).slice(0, 120) : 'нет связи'), true); return; }
-    this.say('Ссылка сохранена');
-  }
-
   async updateApply() {
     if (!this._upd || !confirm('Обновить сейчас? Сервис перезапустится, активные загрузки прерватся.')) return;
     const built = (this._ver || {}).built, tag = this._upd.tag;
@@ -1223,7 +1217,6 @@ class HlsDownloader extends HTMLElement {
     try {
       const j = await (await fetch('/api/settings')).json();
       this.ui.par.value = j.parallel;
-      this.ui.uru.value = j.update_url || 'https://github.com/BagmanovIlnar/hls_dl';
     } catch { this.ui.par.value = 2; }
   }
 
