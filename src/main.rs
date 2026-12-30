@@ -1344,6 +1344,8 @@ async fn run_yt(app: &App, id: u64, req: &NewJob, job: &Arc<Job>) -> Result<(), 
         "--print".into(),
         "after_move:filepath".into(), // финальный путь одним print-ом
         "--no-simulate".into(),       // print по умолчанию = симуляция, важно отключить
+        "--check-formats".into(),      // перепроверить выбранные потоки маленьким запросом: YouTube бывает отдаёт 403/503 на «лучший» (AV1)
+        //                               // формат, yt-dlp молча возьмёт следующий рабочий (напр. H.264 137) вместо ошибки
     ];
     if let Some(m) = merge {
         args.push("--merge-output-format".into());
