@@ -105,7 +105,10 @@ class HlsDownloader extends HTMLElement {
         .tile.over { outline: 2px dashed #7b6cff; outline-offset: -2px; }
         .mtree .row:hover { background: #222; }
         .mtree .row.sel { background: #2a2a4a; color: #cfc9ff; }
-        .mbox .mtree { max-height: 200px; min-width: 0; border: 1px solid #2a2a2a; border-radius: 8px; } /* «Каталог» в окнах Добавить/актер */
+        .combo { position: relative; display: flex; gap: 6px; } /* «Каталог» в окнах Добавить/актер — комбобокс: поле пути + ▾, дерево выпадает под полем */
+        .combo input { flex: 1; min-width: 0; }
+        .combo .t { flex: none; }
+        .combo .mtree { position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 0; max-height: 55vh; box-sizing: border-box; z-index: 5; background: #1b1b1b; border: 1px solid #2a2a2a; border-radius: 8px; box-shadow: 0 10px 28px rgba(0,0,0,.6); }
         .tile .th { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #000; } /* кадр из видео вместо 🎬 */
         .info .srcrow { display: flex; gap: 6px; align-items: center; min-width: 0; }
         .info .srcrow input { flex: 1; min-width: 60px; padding: 4px 8px; font-size: 13px; }
@@ -283,7 +286,7 @@ class HlsDownloader extends HTMLElement {
               <label>Имя файла</label><input class="name" type="text" placeholder="подставится из ссылки, расширение добавится само">
               <label>Качество</label><select class="q"><option value="">Авто (лучшее)</option></select>
               <label>Формат</label><select class="fmt">${opt(FMT)}</select>
-              <label>Каталог</label><div class="dir mtree"></div>
+              <label>Каталог</label><div class="dir combo"><input type="text" placeholder="корень" autocomplete="off" spellcheck="false"><button class="ghost t" type="button" title="Выбрать каталог из дерева">▾</button><div class="mtree" hidden></div></div>
             </div>
             <div class="mfoot">
               <span class="st2">Проверка ссылки запускается при вводе</span>
@@ -298,7 +301,7 @@ class HlsDownloader extends HTMLElement {
             <h4>Все видео актера — Pornhub</h4>
             <div class="grid two">
               <label>Ссылка</label><input class="aurl" type="url" placeholder="https://www.pornhub.com/model/…" required>
-              <label>Каталог</label><div class="dir mtree"></div>
+              <label>Каталог</label><div class="dir combo"><input type="text" placeholder="корень" autocomplete="off" spellcheck="false"><button class="ghost t" type="button" title="Выбрать каталог из дерева">▾</button><div class="mtree" hidden></div></div>
               <label>Все: формат</label><select class="fmt" title="Меняет формат в каждой строке таблицы">${opt(FMT)}</select>
               <label>Все: качество</label><select class="q" title="Меняет качество в каждой строке таблицы; варианты — найденные у видео, где такого нет — строка остаётся как была">${opt(AUTO)}</select>
             </div>
@@ -415,8 +418,10 @@ class HlsDownloader extends HTMLElement {
     this.ui.lpass.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.login(); });
     this.ui.luser.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.ui.lpass.focus(); });
     this.ui.out.addEventListener('click', async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); });
+    this.root.addEventListener('pointerdown', (e) => { if (!e.target.closest('.combo')) this.closePopups(); }); // клик мимо комбобокса — закрыть список
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
+      if (this.closePopups()) return; // открытый список «Каталога» Esc закрывает, окно остаётся
       if (!this.ui.pvm.hidden) this.closePreview();
       else if (!this.ui.addm.hidden) this.closeAdd();
       else if (!this.ui.actm.hidden) this.ui.actm.hidden = true;
@@ -602,7 +607,7 @@ class HlsDownloader extends HTMLElement {
     this.ui.aurl.value = '';
     this.ui.aq.innerHTML = '<option value="">Авто (лучшее)</option>';
     this.ui.afmt.selectedIndex = 0;
-    this.dirTree(this.ui.adir, (p) => (this._adirPick = p), this._root); // корень по умолчанию
+    this.combo(this.ui.adir, (p) => (this._adirPick = p), this._root); // корень по умолчанию
     this.ui.aname.value = '';
     this.ui.ast2.textContent = '';
     this._nameTouched = false;
@@ -699,7 +704,7 @@ class HlsDownloader extends HTMLElement {
     this.ui.saurl.value = '';
     this.ui.sfmt.selectedIndex = 0; // окно открывается чистым, как «Добавить»: прошлая настройка не висит до нового списка
     this.ui.sq.innerHTML = opt(AUTO); // варианты качества появятся вместе со списком
-    this.dirTree(this.ui.sdir, (p) => (this._sdirPick = p), this._root); // как «Добавить»: корень по умолчанию
+    this.combo(this.ui.sdir, (p) => (this._sdirPick = p), this._root); // как «Добавить»: корень по умолчанию
     this.ui.sst.textContent = 'Список собирается при вводе ссылки';
     this.ui.sscr.hidden = true;
     this.ui.sok.textContent = 'Скачать выбранные';
@@ -1046,8 +1051,40 @@ class HlsDownloader extends HTMLElement {
     this.dirTree(this.ui.mtree, (p) => this.pickTree(p), null);
   }
 
+  // «Каталог» в окнах Добавить/актер — комбобокс: поле с путём (можно напечатать свой, сервер создаст) + ▾;
+  // при фокусе/клике на поле или ▾ под ним выпадает ленивое дерево dirTree, выбор строки закрывает список.
+  // pre — значение при открытии окна (корень); печать закрывает список. При повторном раскрытии дерево
+  // разворачивается до текущего значения (dirTree делает это по pre)
+  combo(wrap, onPick, pre) {
+    const inp = wrap.querySelector('input'), tog = wrap.querySelector('.t'), pop = wrap.querySelector('.mtree');
+    const open = (on) => {
+      if (on && !pop.hidden) return;
+      if (on) this.closePopups();
+      pop.hidden = !on; tog.textContent = on ? '▴' : '▾';
+      if (on) { // не выше свободного места под полем, иначе низ списка уйдёт за экран
+        pop.style.maxHeight = Math.max(120, Math.min(innerHeight * 0.55, innerHeight - inp.getBoundingClientRect().bottom - 12)) + 'px';
+        this.dirTree(pop, (p) => { inp.value = p; onPick(p); open(false); }, inp.value);
+      }
+    };
+    inp.onfocus = () => open(true);
+    inp.onclick = () => open(true);
+    inp.onkeydown = (e) => { if (e.key === 'ArrowDown') { e.preventDefault(); open(true); } };
+    inp.oninput = () => { open(false); onPick(inp.value.trim().replace(/^\/+|\/+$/g, '')); };
+    tog.onclick = () => open(pop.hidden);
+    open(false);
+    inp.value = pre; onPick(pre);
+  }
+
+  // закрыть все выпавшие списки «Каталога»; true — что-то было открыто
+  closePopups() {
+    const open = [...this.root.querySelectorAll('.combo .mtree:not([hidden])')];
+    open.forEach((p) => { p.hidden = true; p.closest('.combo').querySelector('.t').textContent = '▾'; });
+    return open.length > 0;
+  }
+
   // дерево каталогов («Каталог» в Добавить/актер, «Переместить»): ленивое — дети подгружаются при первом
-  // раскрытии, клик по строке выбирает каталог любого уровня; pre — отмеченная строка (null — никакая)
+  // раскрытии, клик по строке выбирает каталог любого уровня; pre — отмеченная строка (null — никакая),
+  // дерево само развернётся до неё
   dirTree(box, onPick, pre) {
     const node = (p, label) => {
       const row = document.createElement('span');
@@ -1069,6 +1106,11 @@ class HlsDownloader extends HTMLElement {
         const kids = (await res.json()).entries.sort((a, b) => a.name.localeCompare(b.name)); // только каталоги (dirs=true)
         if (!kids.length) return d.replaceWith(row); // пустая папка — без стрелки
         sm.after(...kids.map((e) => node((p ? p.replace(/\/$/, '') + '/' : '') + e.name, '📁 ' + e.name)));
+        // pre лежит глубже — разворачиваем дальше по цепочке (каждый уровень подгрузится сам)
+        const want = (pre || '').replace(/\/$/, '');
+        const next = [...d.querySelectorAll(':scope > details')].find((k) => want.startsWith(k.querySelector('.row').dataset.p + '/'));
+        if (next) next.open = true;
+        box.querySelector('.row.sel')?.scrollIntoView({ block: 'nearest' }); // выбранная строка — в видимой части списка
       });
       return d;
     };
