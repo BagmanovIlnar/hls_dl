@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -2479,6 +2479,51 @@ async fn preview(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axu
         .unwrap()
 }
 
+// кадр из видео для плиток «Загрузок»: ffmpeg -ss 3 → один JPEG 320 px; кэш в памяти по пути+mtime,
+// браузеру — сутки. ponytail: без LRU — при 300 плитках кэш сбрасывается целиком
+static THUMBS: LazyLock<Mutex<HashMap<String, (Option<std::time::SystemTime>, Vec<u8>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn jpeg(img: Vec<u8>) -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CACHE_CONTROL, "max-age=86400")
+        .body(Body::from(img))
+        .unwrap()
+}
+
+async fn thumb(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let rel = match safe_rel(q.get("path").map(String::as_str).unwrap_or("")) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    if let Some(r) = scope_err(&ctx, &rel) { return r; }
+    let full = app.out.join(&rel);
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let mtime = meta.modified().ok();
+    let key = rel.to_string_lossy().to_string();
+    if let Some((t, img)) = THUMBS.lock().unwrap().get(&key) {
+        if *t == mtime { return jpeg(img.clone()); }
+    }
+    let st = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", "3", "-i"]).arg(&full)
+        .args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "mjpeg", "-q:v", "5", "-"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await;
+    // нет видеопотока (mp3), короче 3 с, недокачан — 404, плитка остаётся с иконкой
+    let img = match st {
+        Ok(o) if o.status.success() && o.stdout.len() > 100 => o.stdout,
+        _ => return (StatusCode::NOT_FOUND, "no frame").into_response(),
+    };
+    let mut c = THUMBS.lock().unwrap();
+    if c.len() >= 300 { c.clear(); }
+    c.insert(key, (mtime, img.clone()));
+    jpeg(img)
+}
+
 // ponytail: минимальный WebDAV class 1/2 без LOCK — Finder/rclone/kde тянут
 async fn dav(State(app): State<App>, req: axum::http::Request<Body>) -> Response {
     let method = req.method().clone();
@@ -2872,6 +2917,7 @@ async fn main() {
         .route("/dav/{*p}", any(dav))
         .route("/api/source", get(source_info).post(source_set))
         .route("/api/preview", get(preview))
+        .route("/api/thumb", get(thumb))
         .route("/api/files", get(list_files).post(mkdir).delete(rm))
         .route("/api/move", post(mv))
         .route("/api/upload", post(upload).layer(axum::extract::DefaultBodyLimit::max(10 << 30)))

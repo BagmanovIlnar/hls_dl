@@ -66,7 +66,7 @@ class HlsDownloader extends HTMLElement {
         .mfoot .st2 { flex: 1; text-align: left; color: #888; font-size: 12px; align-self: center; }
         .row { display: flex; align-items: center; gap: 10px; }
         a { color: #7b6cff; }
-        ul.files { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px; }
+        ul.files { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
         .tile { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 6px 8px; border-radius: 10px; cursor: pointer; text-align: center; position: relative; border: 1px solid transparent; }
         .tile:hover { background: #1e1e1e; border-color: #2e2e2e; }
         .tile .ic { font-size: 38px; line-height: 1; }
@@ -103,6 +103,8 @@ class HlsDownloader extends HTMLElement {
         .tile.over { outline: 2px dashed #7b6cff; outline-offset: -2px; }
         .mtree .row:hover { background: #222; }
         .mtree .row.sel { background: #2a2a4a; color: #cfc9ff; }
+        .mbox .mtree { max-height: 200px; min-width: 0; border: 1px solid #2a2a2a; border-radius: 8px; } /* «Каталог» в окнах Добавить/актер */
+        .tile .th { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #000; } /* кадр из видео вместо 🎬 */
         .info .srcrow { display: flex; gap: 6px; align-items: center; min-width: 0; }
         .info .srcrow input { flex: 1; min-width: 60px; padding: 4px 8px; font-size: 13px; }
         .info .ok3 { color: #3fb950; align-self: center; }
@@ -146,7 +148,7 @@ class HlsDownloader extends HTMLElement {
           .agrid { min-width: 560px; } /* таблица «все видео актера» на телефоне прокручивается внутри .scr */
           .mfoot { flex-wrap: wrap; }
           .mfoot .st2 { flex-basis: 100%; }
-          ul.files { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
+          ul.files { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
           .login { padding: 16px; }
           .lcard { max-width: 100%; box-sizing: border-box; }
           .upd { top: auto; bottom: 12px; left: 12px; }
@@ -278,7 +280,7 @@ class HlsDownloader extends HTMLElement {
               <label>Имя файла</label><input class="name" type="text" placeholder="подставится из ссылки, расширение добавится само">
               <label>Качество</label><select class="q"><option value="">Авто (лучшее)</option></select>
               <label>Формат</label><select class="fmt">${opt(FMT)}</select>
-              <label>Каталог</label><select class="dir"></select>
+              <label>Каталог</label><div class="dir mtree"></div>
             </div>
             <div class="mfoot">
               <span class="st2">Проверка ссылки запускается при вводе</span>
@@ -293,7 +295,7 @@ class HlsDownloader extends HTMLElement {
             <h4>Все видео актера — Pornhub</h4>
             <div class="grid two">
               <label>Ссылка</label><input class="aurl" type="url" placeholder="https://www.pornhub.com/model/…" required>
-              <label>Каталог</label><select class="dir"></select>
+              <label>Каталог</label><div class="dir mtree"></div>
               <label>Все: формат</label><select class="fmt" title="Меняет формат в каждой строке таблицы">${opt(FMT)}</select>
               <label>Все: качество</label><select class="q" title="Меняет качество в каждой строке таблицы; варианты — найденные у видео, где такого нет — строка остаётся как была">${opt(AUTO)}</select>
             </div>
@@ -464,7 +466,6 @@ class HlsDownloader extends HTMLElement {
     this._root = me.admin ? '' : me.login + '/'; // не-админ живёт в downloads/<логин>/
     this.tick = setInterval(() => this.poll(), 1500);
     this.poll();
-    this.loadDirs();
     if (me.admin && me.mode === 'local') this.ui.navu.hidden = false; // админка видна только админам
     this.ui.updset.hidden = !me.admin; // «Обновление» — только администраторам (в AD — «Domain Admins»): остальным API отвечает 403
     // History API: адрес = рабочая область (/ph /files?dir=… /set /users), назад/вперёд работают
@@ -521,7 +522,6 @@ class HlsDownloader extends HTMLElement {
     for (const j of jobs) {
       if (this._lastStates[j.id] === 'running' && j.state === 'done') {
         this.ls(this.cur); // файл появился — сразу виден в Загрузках, без F5
-        this.loadDirs();
         this.say('Готово: ' + (j.name || j.url)); // строка уходит из грида, итог — здесь
       }
       this._lastStates[j.id] = j.state;
@@ -591,13 +591,12 @@ class HlsDownloader extends HTMLElement {
     this.ui.aurl.value = '';
     this.ui.aq.innerHTML = '<option value="">Авто (лучшее)</option>';
     this.ui.afmt.selectedIndex = 0;
-    this.ui.adir.selectedIndex = 0;
+    this.dirTree(this.ui.adir, (p) => (this._adirPick = p), this._root); // корень по умолчанию
     this.ui.aname.value = '';
     this.ui.ast2.textContent = '';
     this._nameTouched = false;
     this.ui.addm.hidden = false;
     this.ui.aurl.focus();
-    this.loadDirs();
   }
 
   closeAdd() { this.ui.addm.hidden = true; }
@@ -614,7 +613,7 @@ class HlsDownloader extends HTMLElement {
           url,
           quality: this.ui.aq.value ? parseInt(this.ui.aq.value, 10) : null,
           format: this.ui.afmt.value || null,
-          dir: this.ui.adir.value || null,
+          dir: this._adirPick || null,
           name: this.ui.aname.value.trim() || null,
         }),
       });
@@ -689,14 +688,13 @@ class HlsDownloader extends HTMLElement {
     this.ui.saurl.value = '';
     this.ui.sfmt.selectedIndex = 0; // окно открывается чистым, как «Добавить»: прошлая настройка не висит до нового списка
     this.ui.sq.innerHTML = opt(AUTO); // варианты качества появятся вместе со списком
-    this.ui.sdir.selectedIndex = 0; // как «Добавить»: корень, существующие папки подставит loadDirs
+    this.dirTree(this.ui.sdir, (p) => (this._sdirPick = p), this._root); // как «Добавить»: корень по умолчанию
     this.ui.sst.textContent = 'Список собирается при вводе ссылки';
     this.ui.sscr.hidden = true;
     this.ui.sok.textContent = 'Скачать выбранные';
     this.ui.sok.disabled = true;
     this.ui.actm.hidden = false;
     this.ui.saurl.focus();
-    this.loadDirs();
   }
 
   async actorProbe() {
@@ -742,7 +740,7 @@ class HlsDownloader extends HTMLElement {
   }
 
   async actorGo() {
-    const dir = this.ui.sdir.value || null; // значения — те же, что в «Каталоге» окна «Добавить»
+    const dir = this._sdirPick || null; // каталог — из дерева, как в окне «Добавить»
     const rows = [...this.ui.stb.rows].filter((tr) => tr.querySelector('.ck').checked);
     this.ui.sok.disabled = true;
     for (const [i, tr] of rows.entries()) {
@@ -786,6 +784,10 @@ class HlsDownloader extends HTMLElement {
     this.ui.crumb.textContent = 'downloads/' + this.cur;
     this.ui.files.textContent = '';
     const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
+    // видео — кадр (ffmpeg на сервере); не вышло (mp3, недокачан) — иконка
+    const pic = (child, n) => /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n)
+      ? `<img class="th" alt="" loading="lazy" src="/api/thumb?path=${encodeURIComponent(child)}" onerror="this.outerHTML='<span class=ic>🎬</span>'">`
+      : `<span class="ic">${icon(n)}</span>`;
     for (const e of j.entries) {
       const li = document.createElement('li');
       const child = (this.cur ? this.cur + '/' : '') + e.name;
@@ -803,7 +805,7 @@ class HlsDownloader extends HTMLElement {
       } else {
         li.className = 'tile';
         li.title = e.name;
-        li.innerHTML = `<span class="ic">${icon(e.name)}</span><span class="nm">${esc(e.name)}</span><span class="sz">${this.fmtSize(e.size)}</span>
+        li.innerHTML = `${pic(child, e.name)}<span class="nm">${esc(e.name)}</span><span class="sz">${this.fmtSize(e.size)}</span>
           <span class="acts">
             <a class="ghost dl" href="${this.davUrl(child)}" download title="скачать">⬇</a>
             <button class="ghost pv2" title="просмотр">▶</button>
@@ -988,7 +990,6 @@ class HlsDownloader extends HTMLElement {
     this.say(`Загружено файлов: ${n}`);
     this.ui.upl.value = '';
     this.ls(this.cur);
-    this.loadDirs();
   }
 
   async mkdir() {
@@ -998,7 +999,6 @@ class HlsDownloader extends HTMLElement {
     if (!res.ok) { this.say('Папка: ' + await res.text(), true); return; }
     this.ui.newdir.value = '';
     this.ls(this.cur);
-    this.loadDirs();
   }
 
   // перемещение внутри downloads: окно с деревом папок, цель выбирается кликом
@@ -1012,7 +1012,6 @@ class HlsDownloader extends HTMLElement {
     const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from: path, to }) });
     if (!r.ok) { this.say('Переименование: ' + await r.text(), true); return; }
     this.ls(this.cur);
-    this.loadDirs();
   }
 
   async mv(path) {
@@ -1021,36 +1020,40 @@ class HlsDownloader extends HTMLElement {
     this.ui.mvtitle.textContent = 'Переместить «' + path.split('/').pop() + '»';
     this.ui.mvbox.style.cssText = ''; // после прошлого перетаскивания — снова по центру
     this.ui.mvo.disabled = true;
-    this.ui.mtree.textContent = '…';
     this.ui.movem.hidden = false;
-    // дерево — обходом /api/files (тот же, что у селекта «Каталог»)
-    const build = async (p) => {
-      const kids = [];
-      const res = await fetch('/api/files?path=' + encodeURIComponent(p));
-      if (res.ok) {
-        const j = await res.json();
-        for (const e of j.entries.filter((e) => e.dir).sort((a, b) => a.name.localeCompare(b.name))) {
-          kids.push(await build((p ? p + '/' : '') + e.name));
-        }
-      }
-      return { name: p ? p.split('/').pop() : 'downloads', path: p, kids };
-    };
-    const tree = await build(this._root);
-    const box = this.ui.mtree;
-    box.textContent = '';
-    const render = (n) => {
+    this.dirTree(this.ui.mtree, (p) => this.pickTree(p), null);
+  }
+
+  // дерево каталогов («Каталог» в Добавить/актер, «Переместить»): ленивое — дети подгружаются при первом
+  // раскрытии, клик по строке выбирает каталог любого уровня; pre — отмеченная строка (null — никакая)
+  dirTree(box, onPick, pre) {
+    const node = (p, label) => {
       const row = document.createElement('span');
-      row.className = 'row'; row.dataset.p = n.path;
-      row.textContent = n.path === this._root ? '📂 downloads/' + this._root : '📁 ' + n.name;
-      row.title = n.path || 'корень';
-      row.onclick = (e) => { e.preventDefault(); e.stopPropagation(); this.pickTree(n.path); };
-      if (!n.kids.length) return row;
-      const d = document.createElement('details'); d.open = true; // папок немного — все раскрыты
-      const sm = document.createElement('summary'); sm.append(row);
-      d.append(sm, ...n.kids.map(render));
+      row.className = 'row'; row.dataset.p = p;
+      row.textContent = label; row.title = p || 'корень';
+      if (p === pre) row.classList.add('sel');
+      row.onclick = (e) => {
+        e.preventDefault(); e.stopPropagation();
+        box.querySelectorAll('.row').forEach((r) => r.classList.toggle('sel', r === row));
+        onPick(p);
+      };
+      const d = document.createElement('details');
+      const sm = document.createElement('summary'); sm.append(row); d.append(sm);
+      d.addEventListener('toggle', async () => {
+        if (!d.open || d.dataset.ok) return;
+        const res = await fetch('/api/files?path=' + encodeURIComponent(p));
+        if (!res.ok) return; // сеть/права — стрелка останется, повторное раскрытие попробует снова
+        d.dataset.ok = 1;
+        const kids = (await res.json()).entries.filter((e) => e.dir).sort((a, b) => a.name.localeCompare(b.name));
+        if (!kids.length) return d.replaceWith(row); // пустая папка — без стрелки
+        sm.after(...kids.map((e) => node((p ? p.replace(/\/$/, '') + '/' : '') + e.name, '📁 ' + e.name)));
+      });
       return d;
     };
-    box.append(render(tree));
+    box.textContent = '';
+    const root = node(this._root, '📂 downloads/' + this._root + ' (корень)');
+    box.append(root);
+    root.open = true; // первый уровень виден сразу
   }
 
   pickTree(path) {
@@ -1066,7 +1069,6 @@ class HlsDownloader extends HTMLElement {
     if (!r.ok) { this.say('Перемещение: ' + await r.text(), true); return; }
     this.ui.movem.hidden = true;
     this.ls(this.cur);
-    this.loadDirs();
   }
 
   // drag-n-drop: плитку (файл/каталог) тащим мышью на папку или на ⬆
@@ -1095,7 +1097,6 @@ class HlsDownloader extends HTMLElement {
       const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to }) });
       if (!r.ok) { this.say('Перемещение: ' + await r.text(), true); return; }
       this.ls(this.cur);
-      this.loadDirs();
     });
   }
 
@@ -1123,7 +1124,6 @@ class HlsDownloader extends HTMLElement {
     const res = await fetch('/api/files', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
     if (!res.ok) { this.say('Удаление: ' + await res.text(), true); return; }
     this.ls(this.cur);
-    this.loadDirs();
   }
 
   // ---------- обновление: последний релиз GitHub (CI собирает бинарник на каждый push в main) ----------
@@ -1180,36 +1180,6 @@ class HlsDownloader extends HTMLElement {
       setTimeout(poll, 3000);
     };
     setTimeout(poll, 3000);
-  }
-  // каталогы для селекта «куда скачать» (глубина ≤3)
-  async loadDirs() {
-    const dirs = [];
-    const walk = async (p, d) => {
-      if (d > 3) return;
-      const res = await fetch('/api/files?path=' + encodeURIComponent(p));
-      if (!res.ok) return;
-      const j = await res.json();
-      for (const e of j.entries.filter((e) => e.dir)) {
-        const c = (p ? p + '/' : '') + e.name;
-        dirs.push(c);
-        await walk(c, d + 1);
-      }
-    };
-    await walk(this._root, 0);
-    // корень + существующие папки — в «Каталог» окна «Добавить» и окна актера
-    for (const sel of [this.ui.adir, this.ui.sdir]) {
-      const cur = sel.value;
-      sel.textContent = '';
-      const root = document.createElement('option');
-      root.value = this._root; root.textContent = 'downloads/' + this._root + ' (корень)';
-      sel.append(root);
-      for (const d of dirs) {
-        const o = document.createElement('option');
-        o.value = d; o.textContent = d;
-        sel.append(o);
-      }
-      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
-    }
   }
 
   // ---------- настройки ----------
