@@ -103,6 +103,8 @@ class HlsDownloader extends HTMLElement {
         .mtree > details { margin-left: 0; }
         .mtree .row { cursor: pointer; padding: 3px 6px; border-radius: 6px; display: block; width: fit-content; }
         .tile.over { outline: 2px dashed #7b6cff; outline-offset: -2px; }
+        .tile.updir { border: 1px dashed #333; } /* «⬆ вверх» — первая плитка, если есть куда подниматься */
+        .tile.updir .nm { color: #888; }
         .mtree .row:hover { background: #222; }
         .mtree .row.sel { background: #2a2a4a; color: #cfc9ff; }
         .combo { position: relative; display: flex; gap: 6px; } /* «Каталог» в окнах Добавить/актер — комбобокс: поле пути + ▾, дерево выпадает под полем */
@@ -193,7 +195,6 @@ class HlsDownloader extends HTMLElement {
       <section class="pg-files" hidden>
         <div class="toolbar">
           <span class="crumb" style="color:#aaa; flex:1"></span>
-          <button class="ghost up" type="button">↑ Вверх</button>
         </div>
         <div class="row" style="margin-bottom:10px">
           <input type="file" class="upl" multiple hidden>
@@ -349,7 +350,7 @@ class HlsDownloader extends HTMLElement {
       nav: s.querySelector('aside'), tbody: $('.queue tbody'), ytbody: $('.ytbody'), add2: $('.add2'), del2: $('.del2'), pall: $('.pall'), pall2: $('.pall2'),
       add: $('.add'), del: $('.del'), addm: $('.addm'), aurl: $('.addm .url'), aname: $('.addm .name'), aq: $('.addm .q'),
       afmt: $('.addm .fmt'), adir: $('.addm .dir'), acancel: $('.addm .cancel'), aok: $('.addm .ok'), ast2: $('.addm .st2'),
-      crumb: $('.crumb'), up: $('.up'), files: $('.files'), newdir: $('.newdir'), mk: $('.mk'), upl: $('.upl'), upb: $('.upb'),
+      crumb: $('.crumb'), files: $('.files'), newdir: $('.newdir'), mk: $('.mk'), upl: $('.upl'), upb: $('.upb'),
       pager: $('.pager'), pgp: $('.pgp'), pgn: $('.pgn'), pgt: $('.pgt'),
       pv: $('.pv'), pvm: $('.pvm'), mclose: $('.mclose'),
       utable: $('.utable tbody'), userm: $('.userm'), utitle: $('.utitle'), ulogin: $('.ulogin'), upass: $('.upass'),
@@ -387,10 +388,6 @@ class HlsDownloader extends HTMLElement {
     this.ui.mvc.addEventListener('click', () => this.ui.movem.hidden = true);
     this.ui.mvo.addEventListener('click', () => this.mvGo());
     this.dragify(this.ui.movem, this.ui.mvbox, this.ui.mvtitle);
-    const parent = () => this.cur.split('/').slice(0, -1).join('/');
-    this.ui.up.addEventListener('click', () => { if (this.cur !== this._root) this.ls(parent()); });
-    this.ui.up.title = 'на уровень выше (перетащите файл сюда, чтобы переместить в родительский каталог)';
-    this.dropTo(this.ui.up, parent); // родитель пересчитывается в момент drop
     for (const [b, d] of [[this.ui.pgp, -1], [this.ui.pgn, 1]]) b.addEventListener('click', () => { scrollTo(0, 0); this.ls(this.cur, this._fpage + d); });
     this.ui.mk.addEventListener('click', () => this.mkdir());
     this.ui.upb.addEventListener('click', () => this.ui.upl.click());
@@ -792,6 +789,10 @@ class HlsDownloader extends HTMLElement {
 
   // постранично: FPAGE плиток на страницу — большая папка не рендерит сотни плиток и кадров; адрес /files?dir=…&page=N.
   // освежение текущего каталога (после удаления/переименования/скачивания) — той же страницей
+  // родитель текущего каталога и есть ли куда подниматься (корень не-админа приходит с сервера без хвостового «/»)
+  parent() { return this.cur.split('/').slice(0, -1).join('/'); }
+  canUp() { return this.cur.replace(/\/+$/, '') !== this._root.replace(/\/+$/, ''); }
+
   async ls(path = '', p) {
     const dirChanged = path !== this.cur;
     if (p === undefined) p = dirChanged ? 0 : this._fpage || 0; // страница не задана: новый каталог → первая, освежение — та же
@@ -810,6 +811,15 @@ class HlsDownloader extends HTMLElement {
     this.ui.pgp.disabled = p === 0;
     this.ui.pgn.disabled = p === pages - 1;
     this.ui.files.textContent = '';
+    if (this.canUp()) { // «⬆ вверх» — первая плитка: клик — в родителя, можно уронить файл/папку
+      const up = document.createElement('li');
+      up.className = 'tile updir';
+      up.title = '⬆ на уровень выше: downloads/' + this.parent() + ' (перетащите сюда файл или папку, чтобы переместить в родительский каталог)';
+      up.innerHTML = '<span class="ic">⬆</span><span class="nm">вверх</span>';
+      up.onclick = () => this.ls(this.parent());
+      this.dropTo(up, () => this.parent());
+      this.ui.files.append(up);
+    }
     const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
     // видео — кадр (ffmpeg на сервере); не вышло (mp3, недокачан) — иконка
     const pic = (child, n) => /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n)
