@@ -105,6 +105,7 @@ class HlsDownloader extends HTMLElement {
         .tile.over { outline: 2px dashed #7b6cff; outline-offset: -2px; }
         .tile.updir { border: 1px dashed #333; } /* «⬆ вверх» — первая плитка, если есть куда подниматься */
         .tile.updir .nm { color: #888; }
+        .tile.sel { background: #2a2a4a; border-color: #7b6cff; } /* выделенная кликом плитка */
         .mtree .row:hover { background: #222; }
         .mtree .row.sel { background: #2a2a4a; color: #cfc9ff; }
         .combo { position: relative; display: flex; gap: 6px; } /* «Каталог» в окнах Добавить/актер — комбобокс: поле пути + ▾, дерево выпадает под полем */
@@ -390,6 +391,7 @@ class HlsDownloader extends HTMLElement {
     this.dragify(this.ui.movem, this.ui.mvbox, this.ui.mvtitle);
     for (const [b, d] of [[this.ui.pgp, -1], [this.ui.pgn, 1]]) b.addEventListener('click', () => { scrollTo(0, 0); this.ls(this.cur, this._fpage + d); });
     this.ui.mk.addEventListener('click', () => this.mkdir());
+    this.ui.files.addEventListener('click', (ev) => { if (ev.target === this.ui.files) this.select(null); }); // клик по пустому месту — снять выделение
     this.ui.upb.addEventListener('click', () => this.ui.upl.click());
     this.ui.upl.addEventListener('change', () => this.uploadFiles(this.ui.upl.files));
     this.ui.newdir.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.mkdir(); });
@@ -816,7 +818,7 @@ class HlsDownloader extends HTMLElement {
       up.className = 'tile updir';
       up.title = '⬆ на уровень выше: downloads/' + this.parent() + ' (перетащите сюда файл или папку, чтобы переместить в родительский каталог)';
       up.innerHTML = '<span class="ic">⬆</span><span class="nm">вверх</span>';
-      up.onclick = () => this.ls(this.parent());
+      this.tileClick(up, () => this.ls(this.parent()));
       this.dropTo(up, () => this.parent());
       this.ui.files.append(up);
     }
@@ -833,7 +835,7 @@ class HlsDownloader extends HTMLElement {
         li.title = e.name;
         li.innerHTML = `<span class="ic">📁</span><span class="nm">${esc(e.name)}</span>
           <span class="acts"><button class="ghost rn" title="переименовать">✎</button><button class="ghost mv2" title="переместить">✂</button><button class="ghost rm" title="удалить">✕</button></span>`;
-        li.onclick = () => this.ls(child);
+        this.tileClick(li, () => this.ls(child));
         this.dragTile(li, child);
         this.dropTo(li, child);
         li.querySelector('.rn').onclick = (ev) => { ev.stopPropagation(); this.rn(child); };
@@ -851,7 +853,7 @@ class HlsDownloader extends HTMLElement {
             <button class="ghost mv2" title="переместить">✂</button>
             <button class="ghost rm" title="удалить">✕</button>
           </span>`;
-        li.onclick = () => li.querySelector('.pv2').click();
+        this.tileClick(li, () => li.querySelector('.pv2').click());
         this.dragTile(li, child);
         li.querySelector('.dl').onclick = (ev) => ev.stopPropagation();
         li.querySelector('.pv2').onclick = (ev) => {
@@ -868,6 +870,16 @@ class HlsDownloader extends HTMLElement {
       }
       this.ui.files.append(li);
     }
+  }
+
+  // выделенная кликом плитка (null — снять выделение)
+  select(li) { this.ui.files.querySelectorAll('.tile').forEach((x) => x.classList.toggle('sel', x === li)); }
+
+  // плитка «Загрузок»: клик — выделить, двойной клик — открыть (папка → войти, файл — просмотр);
+  // клики по кнопкам плитки (✎ ✂ ✕ ▶ …) не считаются — у них свои обработчики
+  tileClick(li, open) {
+    li.onclick = (ev) => { if (!ev.target.closest('.acts')) this.select(li); };
+    li.ondblclick = (ev) => { if (!ev.target.closest('.acts')) open(); };
   }
 
   // информация о файле: формат, размер, ссылка-источник (открывается в новой вкладке)
