@@ -17,7 +17,7 @@ const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;'
 const FMT = [['', 'Как есть (mp4/ts)'], ['mp4', 'MP4'], ['mkv', 'MKV'], ['ts', 'TS'], ['mp3', 'MP3 (только звук)']];
 const AUTO = [['', 'Авто (лучшее)']]; // варианты качества в гриде актера — только реальные, со страниц видео
 const opt = (list, cur = '') => list.map(([v, t]) => `<option value="${v}"${String(v) === cur ? ' selected' : ''}>${t}</option>`).join('');
-const FPAGE = 60; // плиток на страницу в «Загрузках»
+const FPAGE = 30; // плиток на страницу в «Загрузках»: 30 ≈ 5 рядов, панель страниц видна в папках от 31 плитки
 class HlsDownloader extends HTMLElement {
   connectedCallback() {
     if (this.shadowRoot) return;
@@ -116,6 +116,7 @@ class HlsDownloader extends HTMLElement {
         .combo .t:hover { border-color: transparent; background: #2a2a2a; color: #fff; }
         .combo .mtree { position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 0; max-height: 55vh; box-sizing: border-box; z-index: 5; background: #1b1b1b; border: 1px solid #2a2a2a; border-radius: 8px; box-shadow: 0 10px 28px rgba(0,0,0,.6); }
         .tile .th { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #000; } /* кадр из видео вместо 🎬 */
+        .tile .fdbadge { position: absolute; top: 15px; left: 11px; font-size: 13px; line-height: 1; padding: 3px 5px; border-radius: 6px; background: rgba(0,0,0,.6); pointer-events: none; } /* папка с кадром из видео внутри — метка, чтобы отличать от файла */
         .info .srcrow { display: flex; gap: 6px; align-items: center; min-width: 0; }
         .info .srcrow input { flex: 1; min-width: 60px; padding: 4px 8px; font-size: 13px; }
         .info .ok3 { color: #3fb950; align-self: center; }
@@ -828,9 +829,10 @@ class HlsDownloader extends HTMLElement {
       this.ui.files.append(up);
     }
     const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
-    // видео — кадр (ffmpeg на сервере); не вышло (mp3, недокачан) — иконка
-    const pic = (child, n) => /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n)
-      ? `<img class="th" alt="" loading="lazy" src="/api/thumb?path=${encodeURIComponent(child)}" onerror="this.outerHTML='<span class=ic>🎬</span>'">`
+    // видео — кадр (ffmpeg на сервере); папка — кадр из «случайного» видео внутри + метка 📁; не вышло (mp3, пустая папка, недокачан) — иконка.
+    // &v=<mtime>: файл дозакачался/заменён → другой адрес, браузер не покажет старый кадр из своего кэша (сутки)
+    const pic = (child, n, dir = false, v = 0) => (dir || /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n))
+      ? `<img class="th" alt="" loading="lazy" src="/api/thumb?path=${encodeURIComponent(child)}&v=${v}" onerror="const b = this.nextElementSibling; this.outerHTML='<span class=ic>${dir ? '📁' : '🎬'}</span>'; b?.classList.contains('fdbadge') && b.remove()">${dir ? '<span class="fdbadge">📁</span>' : ''}`
       : `<span class="ic">${icon(n)}</span>`;
     for (const e of j.entries) {
       const li = document.createElement('li');
@@ -838,7 +840,7 @@ class HlsDownloader extends HTMLElement {
       if (e.dir) {
         li.className = 'tile';
         li.title = e.name;
-        li.innerHTML = `<span class="ic">📁</span><span class="nm">${esc(e.name)}</span>
+        li.innerHTML = `${pic(child, e.name, true, e.mtime)}<span class="nm">${esc(e.name)}</span>
           <span class="acts"><button class="ghost rn" title="переименовать">✎</button><button class="ghost mv2" title="переместить">✂</button><button class="ghost rm" title="удалить">✕</button></span>`;
         this.tileClick(li, () => this.ls(child));
         this.dragTile(li, child);
@@ -849,7 +851,7 @@ class HlsDownloader extends HTMLElement {
       } else {
         li.className = 'tile';
         li.title = e.name;
-        li.innerHTML = `${pic(child, e.name)}<span class="nm">${esc(e.name)}</span><span class="sz">${this.fmtSize(e.size)}</span>
+        li.innerHTML = `${pic(child, e.name, false, e.mtime)}<span class="nm">${esc(e.name)}</span><span class="sz">${this.fmtSize(e.size)}</span>
           <span class="acts">
             <a class="ghost dl" href="${this.davUrl(child)}" download title="скачать">⬇</a>
             <button class="ghost pv2" title="просмотр">▶</button>

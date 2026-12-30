@@ -2547,6 +2547,32 @@ fn parse_duration(stderr: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + s)
 }
 
+fn is_video(name: &str) -> bool {
+    ["ts", "mkv", "mp4", "m4v", "mov", "webm", "avi"].iter().any(|x| name.to_ascii_lowercase().ends_with(&format!(".{x}")))
+}
+
+// видео для кадра папки: всё видео до 3 уровней вниз (PornHub/<модель>/*.mp4), «случайное» по хэшу пути папки;
+// список сортируем — порядок read_dir зависит от ФС, а выбор должен быть стабильным, пока состав не меняется
+fn pick_video(dir: &Path, key: &str) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    fn walk(d: &Path, depth: u8, out: &mut Vec<std::path::PathBuf>) {
+        if depth == 0 || out.len() >= 2000 { return; } // ponytail: потолок 2000 — дальше кадр всё равно «случайный»
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') { continue; }
+                if e.path().is_dir() { walk(&e.path(), depth - 1, out); } else if is_video(&name) { out.push(e.path()); }
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, 3, &mut v);
+    v.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    (!v.is_empty()).then(|| v[(h.finish() as usize) % v.len()].clone())
+}
+
 // кадр из видео для плиток «Загрузок»: ffmpeg -ss <случайная позиция> → один JPEG 320 px; кэш в памяти по пути+mtime,
 // браузеру — сутки. ponytail: без LRU — при 300 плитках кэш сбрасывается целиком
 static THUMBS: LazyLock<Mutex<HashMap<String, (Option<std::time::SystemTime>, Vec<u8>)>>> =
@@ -2567,22 +2593,25 @@ async fn thumb(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axum:
     };
     if let Some(r) = scope_err(&ctx, &rel) { return r; }
     let full = app.out.join(&rel);
+    let key = rel.to_string_lossy().to_string();
+    // папка → кадр из «случайного» видео внутри (иначе плитки PornHub/<модель>/ — сплошные 📁, видео в них на уровень ниже)
+    let src = if full.is_dir() { pick_video(&full, &key) } else { Some(full.clone()) };
+    let Some(src) = src else { return (StatusCode::NOT_FOUND, "no video inside").into_response() };
     let Ok(meta) = std::fs::metadata(&full) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let mtime = meta.modified().ok();
-    let key = rel.to_string_lossy().to_string();
+    let mtime = meta.modified().ok(); // у папки меняется при добавлении/удалении/переименовании внутри
     if let Some((t, img)) = THUMBS.lock().unwrap().get(&key) {
         if *t == mtime { return jpeg(img.clone()); }
     }
-    let dur = tokio::process::Command::new("ffmpeg").arg("-i").arg(&full) // без выхода: баннер в stderr и код 1
+    let dur = tokio::process::Command::new("ffmpeg").arg("-i").arg(&src) // без выхода: баннер в stderr и код 1
         .output()
         .await
         .ok()
         .and_then(|o| parse_duration(&String::from_utf8_lossy(&o.stderr)));
     let pos = frame_pos(&key, dur).to_string();
     let st = tokio::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", &pos, "-i"]).arg(&full)
+        .args(["-v", "error", "-ss", &pos, "-i"]).arg(&src)
         .args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "mjpeg", "-q:v", "5", "-"])
         .stderr(std::process::Stdio::null())
         .output()
@@ -2772,6 +2801,8 @@ async fn list_files(State(app): State<App>, Extension(ctx): Extension<UserCtx>, 
                     "name": e.file_name().to_string_lossy(),
                     "dir": ft.map_or(false, |t| t.is_dir()),
                     "size": meta.as_ref().map_or(0, |m| if m.is_file() { m.len() } else { 0 }),
+                    // для адреса кадра (&v=): файл дозакачался/заменён, в папке что-то добавили → браузер не покажет старый кадр из своего кэша
+                    "mtime": meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()),
                 }));
             }
         }
@@ -3053,6 +3084,24 @@ mod tests {
         assert_eq!(self_move(Path::new("a/b"), Path::new("a/b/c")), Some(StatusCode::BAD_REQUEST), "в свой подкаталог");
         assert_eq!(self_move(Path::new("a/b"), Path::new("a/b2")), None, "сосед с похожим именем — можно");
         assert_eq!(self_move(Path::new("a/b"), Path::new("x/b")), None, "обычное перемещение");
+    }
+
+    #[test]
+    fn pick_video_from_folder() {
+        let d = std::env::temp_dir().join(format!("hlsrun-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/note.txt"), "x").unwrap();
+        std::fs::write(d.join("a/b/clip.mkv"), "x").unwrap();
+        std::fs::write(d.join("song.mp3"), "x").unwrap();
+        std::fs::write(d.join("top.MP4"), "x").unwrap(); // расширение без учёта регистра
+        std::fs::write(d.join(".hidden.mp4"), "x").unwrap(); // служебное не берём
+        let pick = |k: &str| pick_video(&d, k).map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().to_string());
+        assert!(["a/b/clip.mkv", "top.MP4"].contains(&pick("x").as_deref().unwrap()), "только видео, до 3 уровней: {:?}", pick("x"));
+        assert_eq!(pick("x"), pick("x"), "стабильный выбор");
+        assert_eq!(pick(" PornHub/"), pick(" PornHub/"), "стабильный выбор");
+        assert_eq!(pick_video(&d.join("empty"), "x"), None, "пустой/нет каталога → None");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
