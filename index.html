@@ -18,6 +18,7 @@ const FMT = [['', 'Как есть (mp4/ts)'], ['mp4', 'MP4'], ['mkv', 'MKV'], [
 const AUTO = [['', 'Авто (лучшее)']]; // варианты качества в гриде актера — только реальные, со страниц видео
 const opt = (list, cur = '') => list.map(([v, t]) => `<option value="${v}"${String(v) === cur ? ' selected' : ''}>${t}</option>`).join('');
 const FPAGE = 30; // плиток на страницу в «Загрузках»: 30 ≈ 5 рядов, панель страниц видна в папках от 31 плитки
+const FRAME_PAR = 3; // кадров одновременно: браузер держит ≤6 соединений на хост — 20–30 кадров (по 2 ffmpeg на файл) забили бы все, и «вверх»/открытие видео ждали бы конца загрузки кадров
 class HlsDownloader extends HTMLElement {
   connectedCallback() {
     if (this.shadowRoot) return;
@@ -831,9 +832,10 @@ class HlsDownloader extends HTMLElement {
     }
     const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
     // видео — кадр (ffmpeg на сервере); папка — кадр из «случайного» видео внутри + метка 📁; не вышло (mp3, пустая папка, недокачан) — иконка.
-    // &v=<mtime>: файл дозакачался/заменён → другой адрес, браузер не покажет старый кадр из своего кэша (сутки)
+    // &v=<mtime>: файл дозакачался/заменён → другой адрес, браузер не покажет старый кадр из своего кэша (сутки).
+    // src ставится не сразу, а очередью loadFrames (≤ FRAME_PAR одновременно); loading=lazy — дальние плитки не грузятся, пока не приблизятся
     const pic = (child, n, dir = false, v = 0) => (dir || /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n))
-      ? `<img class="th" alt="" loading="lazy" src="/api/thumb?path=${encodeURIComponent(child)}&v=${v}" onerror="const b = this.nextElementSibling; this.outerHTML='<span class=ic>${dir ? '📁' : '🎬'}</span>'; b?.classList.contains('fdbadge') && b.remove()">${dir ? '<span class="fdbadge">📁</span>' : ''}`
+      ? `<img class="th" alt="" loading="lazy" data-src="/api/thumb?path=${encodeURIComponent(child)}&v=${v}" onerror="const b = this.nextElementSibling; this.outerHTML='<span class=ic>${dir ? '📁' : '🎬'}</span>'; b?.classList.contains('fdbadge') && b.remove()">${dir ? '<span class="fdbadge">📁</span>' : ''}`
       : `<span class="ic">${icon(n)}</span>`;
     for (const e of j.entries) {
       const li = document.createElement('li');
@@ -878,6 +880,24 @@ class HlsDownloader extends HTMLElement {
       }
       this.ui.files.append(li);
     }
+    this.loadFrames(this.ui.files);
+  }
+
+  // кадры плиток — очередь сверху вниз, не больше FRAME_PAR одновременно; при новом списке очередь прежнего забывается
+  loadFrames(box) {
+    const imgs = [...box.querySelectorAll('img.th[data-src]')];
+    const tok = this._frameTok = (this._frameTok || 0) + 1;
+    let i = 0, run = 0;
+    const done = () => { run--; next(); };
+    const next = () => {
+      if (tok !== this._frameTok) return; // ушли из папки — остальные не нужны
+      while (run < FRAME_PAR && i < imgs.length) {
+        const im = imgs[i++]; run++;
+        im.addEventListener('load', done); im.addEventListener('error', done);
+        im.src = im.dataset.src;
+      }
+    };
+    next();
   }
 
   // выделенная кликом плитка (null — снять выделение)
