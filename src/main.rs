@@ -2145,9 +2145,18 @@ async fn latest_release(client: &reqwest::Client, url: &str) -> Result<serde_jso
     let res = client
         .get(format!("https://api.github.com/repos/{o}/{r}/releases/latest"))
         .header(reqwest::header::USER_AGENT, "hls-dl")
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("GitHub недоступен: {e}")).into_response())?;
+        // Display у reqwest обрезает цепочку причин (dns error / connection reset / tls handshake eof) — идём по source()
+        .map_err(|e| {
+            let mut why = e.to_string();
+            for s in std::iter::successors(std::error::Error::source(&e), |x| std::error::Error::source(*x)) {
+                why.push_str(": ");
+                why.push_str(&s.to_string());
+            }
+            (StatusCode::BAD_GATEWAY, format!("GitHub недоступен: {why}")).into_response()
+        })?;
     let st = res.status();
     if !st.is_success() {
         let t = res.text().await.unwrap_or_default();

@@ -1232,7 +1232,7 @@ class HlsDownloader extends HTMLElement {
     if (manual) { ust.classList.remove('err'); ust.textContent = 'Проверяю…'; }
     const [vr, cr] = await Promise.all([fetch('/api/version'), fetch('/api/update/check')]);
     this._ver = vr.ok ? await vr.json() : {};
-    if (!cr.ok) { if (manual) { ust.classList.add('err'); ust.textContent = 'Не удалось проверить: ' + (await cr.text()).slice(0, 200); } return; }
+    if (!cr.ok) { if (manual) { ust.classList.add('err'); ust.textContent = 'Не удалось проверить: ' + (await cr.text()).slice(0, 400); } return; }
     const rel = (await cr.json()).release;
     if (!rel || !rel.tag) { if (manual) { ust.classList.add('err'); ust.textContent = 'В репозитории нет релизов'; } return; }
     this._upd = rel;
