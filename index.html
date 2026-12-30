@@ -1097,16 +1097,24 @@ class HlsDownloader extends HTMLElement {
   dragTile(li, path) {
     li.draggable = true;
     li.addEventListener('dragstart', (e) => {
+      this._dragXY = [e.clientX, e.clientY]; // откуда повели
       e.dataTransfer.setData('text/plain', path);
       e.dataTransfer.effectAllowed = 'move';
       li.style.opacity = '0.4';
     });
-    li.addEventListener('dragend', () => li.style.opacity = '');
+    li.addEventListener('dragend', () => { li.style.opacity = ''; this._dragXY = null; });
   }
+
+  // «нажал и чуть двинул» (< 40 px от места захвата) — не перетаскивание: иначе файл уезжает в соседнюю папку,
+  // а папка — в саму себя (сервер отвечал «Invalid argument (os error 22)»). Чужие drag'ы (файлы из ОС) не задеты
+  tinyDrag(e) { return !!this._dragXY && Math.hypot(e.clientX - this._dragXY[0], e.clientY - this._dragXY[1]) < 40; }
 
   dropTo(el, dir) {
     const target = () => (typeof dir === 'function' ? dir() : dir);
-    el.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; el.classList.add('over'); });
+    el.addEventListener('dragover', (e) => {
+      if (this.tinyDrag(e)) { el.classList.remove('over'); return; } // без preventDefault браузер сюда не даст отпустить
+      e.preventDefault(); e.dataTransfer.dropEffect = 'move'; el.classList.add('over');
+    });
     el.addEventListener('dragleave', () => el.classList.remove('over'));
     el.addEventListener('drop', async (e) => {
       e.preventDefault(); e.stopPropagation();
@@ -1115,7 +1123,7 @@ class HlsDownloader extends HTMLElement {
       const name = from.split('/').pop();
       const dir = target();
       const to = (dir ? dir + '/' : '') + name;
-      if (!from || to === from) return;
+      if (!from || this.tinyDrag(e) || to === from || to.startsWith(from + '/')) return; // там же, где было, или в свой подкаталог — не перемещение
       const r = await fetch('/api/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to }) });
       if (!r.ok) { this.say('Перемещение: ' + await r.text(), true); return; }
       this.ls(this.cur);

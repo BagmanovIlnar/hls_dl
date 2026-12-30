@@ -2795,6 +2795,11 @@ async fn upload(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Quer
 }
 
 // перемещение файла/каталога внутри downloads: rename + перенос записи журнала источников
+// перемещение в самого себя: тот же путь — нечего делать (204), внутрь себя — нельзя (иначе rename отвечает EINVAL)
+fn self_move(from: &Path, to: &Path) -> Option<StatusCode> {
+    if to == from { Some(StatusCode::NO_CONTENT) } else if to.starts_with(from) { Some(StatusCode::BAD_REQUEST) } else { None }
+}
+
 async fn mv(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(p): Json<MoveReq>) -> Response {
     let (Ok(from), Ok(to)) = (safe_rel(&p.from), safe_rel(&p.to)) else {
         return (StatusCode::BAD_REQUEST, "bad path").into_response();
@@ -2803,6 +2808,9 @@ async fn mv(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(p):
     let src = app.out.join(&from);
     if !src.exists() {
         return (StatusCode::NOT_FOUND, "нет такого файла или каталога").into_response();
+    }
+    if let Some(code) = self_move(&from, &to) {
+        return if code == StatusCode::NO_CONTENT { code.into_response() } else { (code, "нельзя переместить в самого себя").into_response() };
     }
     let dst = app.out.join(&to);
     if dst.exists() {
@@ -2991,6 +2999,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_into_itself() {
+        use std::path::Path;
+        assert_eq!(self_move(Path::new("a/b"), Path::new("a/b")), Some(StatusCode::NO_CONTENT), "тот же путь — нечего делать");
+        assert_eq!(self_move(Path::new("a/b"), Path::new("a/b/c")), Some(StatusCode::BAD_REQUEST), "в свой подкаталог");
+        assert_eq!(self_move(Path::new("a/b"), Path::new("a/b2")), None, "сосед с похожим именем — можно");
+        assert_eq!(self_move(Path::new("a/b"), Path::new("x/b")), None, "обычное перемещение");
+    }
 
     #[test]
     fn random_frame_position() {
