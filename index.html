@@ -17,6 +17,7 @@ const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;'
 const FMT = [['', 'Как есть (mp4/ts)'], ['mp4', 'MP4'], ['mkv', 'MKV'], ['ts', 'TS'], ['mp3', 'MP3 (только звук)']];
 const AUTO = [['', 'Авто (лучшее)']]; // варианты качества в гриде актера — только реальные, со страниц видео
 const opt = (list, cur = '') => list.map(([v, t]) => `<option value="${v}"${String(v) === cur ? ' selected' : ''}>${t}</option>`).join('');
+const FPAGE = 60; // плиток на страницу в «Загрузках»
 class HlsDownloader extends HTMLElement {
   connectedCallback() {
     if (this.shadowRoot) return;
@@ -37,7 +38,7 @@ class HlsDownloader extends HTMLElement {
         input:focus { outline: 1px solid #7b6cff; }
         button.act { background: #7b6cff; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font: inherit; cursor: pointer; }
         button.act:hover { background: #8d7fff; }
-        button.act:disabled { opacity: .4; cursor: default; }
+        button.act:disabled, button.ghost:disabled { opacity: .4; cursor: default; }
         .ghost { background: transparent; border: 1px solid #666; color: #ccc; border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer; text-decoration: none; }
         .ghost:hover { border-color: #999; color: #fff; }
         .toolbar { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; }
@@ -67,6 +68,7 @@ class HlsDownloader extends HTMLElement {
         .row { display: flex; align-items: center; gap: 10px; }
         a { color: #7b6cff; }
         ul.files { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+        .pager { display: flex; justify-content: center; align-items: center; gap: 12px; margin: 14px 0 4px; color: #aaa; }
         .tile { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 6px 8px; border-radius: 10px; cursor: pointer; text-align: center; position: relative; border: 1px solid transparent; }
         .tile:hover { background: #1e1e1e; border-color: #2e2e2e; }
         .tile .ic { font-size: 38px; line-height: 1; }
@@ -94,7 +96,7 @@ class HlsDownloader extends HTMLElement {
         .lcard .lb small { display: block; font-size: 12px; font-weight: 400; color: #777; letter-spacing: 0; }
         .lcard input { width: 100%; box-sizing: border-box; }
         .lerr { color: #f85149; font-size: 13px; min-height: 18px; }
-        aside .out { margin-top: auto; position: sticky; bottom: 0; background: #181818; color: #f85149; }
+        aside .out { margin-top: auto; position: sticky; bottom: 0; background: #181818; color: #f85149; text-align: center; }
         .mtitle2 { cursor: move; user-select: none; }
         .mtree { max-height: 55vh; overflow: auto; text-align: left; min-width: 270px; padding: 2px 10px 6px; }
         .mtree details { margin-left: 16px; }
@@ -197,6 +199,7 @@ class HlsDownloader extends HTMLElement {
           <button class="act mk" type="button">Создать</button>
         </div>
         <ul class="files"></ul>
+        <div class="pager" hidden><button class="ghost pgp" type="button">← Назад</button><span class="pgt"></span><button class="ghost pgn" type="button">Далее →</button></div>
         <div class="modal infom" hidden>
           <div class="mbox info">
             <h4 class="nm2"></h4>
@@ -344,6 +347,7 @@ class HlsDownloader extends HTMLElement {
       add: $('.add'), del: $('.del'), addm: $('.addm'), aurl: $('.addm .url'), aname: $('.addm .name'), aq: $('.addm .q'),
       afmt: $('.addm .fmt'), adir: $('.addm .dir'), acancel: $('.addm .cancel'), aok: $('.addm .ok'), ast2: $('.addm .st2'),
       crumb: $('.crumb'), up: $('.up'), files: $('.files'), newdir: $('.newdir'), mk: $('.mk'), upl: $('.upl'), upb: $('.upb'),
+      pager: $('.pager'), pgp: $('.pgp'), pgn: $('.pgn'), pgt: $('.pgt'),
       pv: $('.pv'), pvm: $('.pvm'), mclose: $('.mclose'),
       utable: $('.utable tbody'), userm: $('.userm'), utitle: $('.utitle'), ulogin: $('.ulogin'), upass: $('.upass'),
       uadmin: $('.uadmin'), usave: $('.usave'), ucancel: $('.ucancel'), utb: $('.pg-users .toolbar'), navu: $('.navu'),
@@ -384,6 +388,7 @@ class HlsDownloader extends HTMLElement {
     this.ui.up.addEventListener('click', () => { if (this.cur !== this._root) this.ls(parent()); });
     this.ui.up.title = 'на уровень выше (перетащите файл сюда, чтобы переместить в родительский каталог)';
     this.dropTo(this.ui.up, parent); // родитель пересчитывается в момент drop
+    for (const [b, d] of [[this.ui.pgp, -1], [this.ui.pgn, 1]]) b.addEventListener('click', () => { scrollTo(0, 0); this.ls(this.cur, this._fpage + d); });
     this.ui.mk.addEventListener('click', () => this.mkdir());
     this.ui.upb.addEventListener('click', () => this.ui.upl.click());
     this.ui.upl.addEventListener('change', () => this.uploadFiles(this.ui.upl.files));
@@ -434,7 +439,7 @@ class HlsDownloader extends HTMLElement {
     this.root.querySelector('.pg-users').hidden = name !== 'users';
     this.root.querySelector('.pg-yt').hidden = name !== 'yt';
     if (name === 'users') this.loadUsers();
-    if (name === 'files') this.ls(this.cur); // зашли — освежаем, вдруг уже что-то скачалось
+    if (name === 'files' && !fromPop) this.ls(this.cur); // зашли — освежаем, вдруг уже что-то скачалось (из route() список ставит сам, с страницей из адреса)
   }
 
   say(msg, err = false) {
@@ -471,7 +476,13 @@ class HlsDownloader extends HTMLElement {
     // History API: адрес = рабочая область (/ph /files?dir=… /set /users), назад/вперёд работают
     window.addEventListener('popstate', () => this.route());
     this.route(true);
-    if (me.admin && !sessionStorage.getItem('hls_upd')) { sessionStorage.setItem('hls_upd', '1'); this.updateCheck(false); } // проверка обновления — раз за заход
+    const done = sessionStorage.getItem('hls_upd_done');
+    if (done) { // страница перезагрузилась после «Обновить» — сообщаем, чем закончилось; авто-проверка не нужна (только что поставили последний релиз)
+      sessionStorage.removeItem('hls_upd_done');
+      this.ui.ugo2.hidden = true;
+      this.ui.upd.querySelector('.t').innerHTML = `✓ Обновление завершено<small>установлена сборка от ${new Date(+done * 1000).toLocaleString()}</small>`;
+      this.ui.upd.hidden = false;
+    } else if (me.admin && !sessionStorage.getItem('hls_upd')) { sessionStorage.setItem('hls_upd', '1'); this.updateCheck(false); } // проверка обновления — раз за заход
   }
 
   // применяем текущий адрес без записи в историю
@@ -480,8 +491,8 @@ class HlsDownloader extends HTMLElement {
     const name = (location.pathname.replace(/\/$/, '').split('/')[1] || 'ph') === 'login' ? 'ph' : location.pathname.replace(/\/$/, '').split('/')[1] || 'ph';
     this.page(name, true);
     if (name === 'files') {
-      const d = new URLSearchParams(location.search).get('dir') || '';
-      this.ls(d.startsWith(this._root) ? d : this._root);
+      const sq = new URLSearchParams(location.search), d = sq.get('dir') || '';
+      this.ls(d.startsWith(this._root) ? d : this._root, parseInt(sq.get('page'), 10) || undefined);
     } else {
       this.ls(this._root); // фон: список освежится к моменту захода в «Загрузки»
     }
@@ -774,14 +785,25 @@ class HlsDownloader extends HTMLElement {
   }
   fmtBytes(b) { return this.fmtSize(b); }
 
-  async ls(path = '') {
+  // постранично: FPAGE плиток на страницу — большая папка не рендерит сотни плиток и кадров; адрес /files?dir=…&page=N.
+  // освежение текущего каталога (после удаления/переименования/скачивания) — той же страницей
+  async ls(path = '', p) {
     const dirChanged = path !== this.cur;
-    const res = await fetch('/api/files?path=' + encodeURIComponent(path));
+    if (p === undefined) p = dirChanged ? 0 : this._fpage || 0; // страница не задана: новый каталог → первая, освежение — та же
+    const res = await fetch('/api/files?path=' + encodeURIComponent(path) + `&offset=${p * FPAGE}&limit=${FPAGE}`);
     const j = await res.json();
     if (!res.ok) { this.say('Не открылось: ' + JSON.stringify(j), true); return; }
+    if (!j.entries.length && j.total && p > 0) return this.ls(path, Math.min(p - 1, Math.ceil(j.total / FPAGE) - 1)); // страница опустела (удалили) → последняя непустая
+    const push = (dirChanged || p !== this._fpage) && this._page === 'files' && !this._popping;
     this.cur = j.path || '';
-    if (dirChanged && this._page === 'files' && !this._popping) history.pushState({}, '', '/files' + (this.cur ? '?dir=' + encodeURIComponent(this.cur) : ''));
+    this._fpage = p;
+    if (push) history.pushState({}, '', '/files' + (this.cur ? '?dir=' + encodeURIComponent(this.cur) : '') + (p ? '&page=' + p : ''));
     this.ui.crumb.textContent = 'downloads/' + this.cur;
+    const pages = Math.max(1, Math.ceil(j.total / FPAGE));
+    this.ui.pager.hidden = pages <= 1;
+    this.ui.pgt.textContent = `Стр. ${p + 1} из ${pages} · всего ${j.total}`;
+    this.ui.pgp.disabled = p === 0;
+    this.ui.pgn.disabled = p === pages - 1;
     this.ui.files.textContent = '';
     const icon = (n) => /\.(mp3|m4a|aac|flac|wav)$/i.test(n) ? '🎵' : /\.(ts|mkv|mp4|m4v|mov|webm|avi)$/i.test(n) ? '🎬' : '📄';
     // видео — кадр (ffmpeg на сервере); не вышло (mp3, недокачан) — иконка
@@ -1041,10 +1063,10 @@ class HlsDownloader extends HTMLElement {
       const sm = document.createElement('summary'); sm.append(row); d.append(sm);
       d.addEventListener('toggle', async () => {
         if (!d.open || d.dataset.ok) return;
-        const res = await fetch('/api/files?path=' + encodeURIComponent(p));
+        const res = await fetch('/api/files?path=' + encodeURIComponent(p) + '&dirs=true');
         if (!res.ok) return; // сеть/права — стрелка останется, повторное раскрытие попробует снова
         d.dataset.ok = 1;
-        const kids = (await res.json()).entries.filter((e) => e.dir).sort((a, b) => a.name.localeCompare(b.name));
+        const kids = (await res.json()).entries.sort((a, b) => a.name.localeCompare(b.name)); // только каталоги (dirs=true)
         if (!kids.length) return d.replaceWith(row); // пустая папка — без стрелки
         sm.after(...kids.map((e) => node((p ? p.replace(/\/$/, '') + '/' : '') + e.name, '📁 ' + e.name)));
       });
@@ -1152,6 +1174,7 @@ class HlsDownloader extends HTMLElement {
     const html = `Новая версия: <a href="${esc(rel.page)}" target="_blank" rel="noopener">${esc(rel.tag)}</a>${rel.name ? ' — ' + esc(rel.name) : ''}<small>${rel.published_at ? new Date(rel.published_at).toLocaleString() : ''} · установлена сборка от ${built}</small>`;
     ust.innerHTML = html;
     this.ui.ugo.hidden = false;
+    this.ui.ugo2.hidden = false;
     this.ui.upd.querySelector('.t').innerHTML = html;
     this.ui.upd.hidden = false;
   }
@@ -1171,12 +1194,15 @@ class HlsDownloader extends HTMLElement {
       for (const b of [this.ui.ugo, this.ui.ugo2]) b.disabled = false;
       return;
     }
-    // ждём перезапуска: снова отвечает уже другая сборка → перезагрузить страницу
+    // ждём перезапуска: снова отвечает уже другая сборка → перезагрузить страницу (итог покажет .upd-уведомление)
     const t0 = Date.now();
     const poll = async () => {
       const v = await fetch('/api/version').then((x) => x.json()).catch(() => null);
-      if (v && (v.built !== built || v.sha.startsWith(tag))) { location.reload(); return; }
+      if (v && (v.built !== built || v.sha.startsWith(tag))) { sessionStorage.setItem('hls_upd_done', v.built); location.reload(); return; }
       if (Date.now() - t0 > 240000) { this.ui.ust.textContent = 'Не дождался перезапуска — смотри docker logs service_hls_dl'; this.ui.upd.hidden = true; return; }
+      const wait = `Жду перезапуска… ${Math.round((Date.now() - t0) / 1000)} с`; // видно, что процесс жив
+      this.ui.ust.textContent = wait;
+      this.ui.upd.querySelector('.t').textContent = wait;
       setTimeout(poll, 3000);
     };
     setTimeout(poll, 3000);

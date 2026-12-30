@@ -2479,7 +2479,30 @@ async fn preview(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axu
         .unwrap()
 }
 
-// кадр из видео для плиток «Загрузок»: ffmpeg -ss 3 → один JPEG 320 px; кэш в памяти по пути+mtime,
+// позиция «случайного» кадра: 10–90 % длительности, случай детерминирован путём — кэш по пути+mtime и
+// max-age браузера остаются честными, кадр не прыгает между заходами; None = длительность неизвестна → как раньше (3 с)
+fn frame_pos(key: &str, dur: Option<f64>) -> f64 {
+    use std::hash::{Hash, Hasher};
+    match dur {
+        Some(d) if d > 1.0 => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            d * (0.1 + 0.8 * ((h.finish() % 1000) as f64 / 1000.0))
+        }
+        Some(_) => 0.0, // короче секунды — первый кадр
+        None => 3.0,
+    }
+}
+
+// длительность из баннера `ffmpeg -i F`: «  Duration: 01:02:03.50, start: …» (сам ffmpeg, без ffprobe —
+// в образ ставится только ffmpeg); N/A → None
+fn parse_duration(stderr: &str) -> Option<f64> {
+    let mut it = stderr.split("Duration: ").nth(1)?.split([',', ':']).map(|p| p.trim().parse::<f64>().ok());
+    let (h, m, s) = (it.next()??, it.next()??, it.next()??);
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+// кадр из видео для плиток «Загрузок»: ffmpeg -ss <случайная позиция> → один JPEG 320 px; кэш в памяти по пути+mtime,
 // браузеру — сутки. ponytail: без LRU — при 300 плитках кэш сбрасывается целиком
 static THUMBS: LazyLock<Mutex<HashMap<String, (Option<std::time::SystemTime>, Vec<u8>)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -2507,13 +2530,19 @@ async fn thumb(State(app): State<App>, Extension(ctx): Extension<UserCtx>, axum:
     if let Some((t, img)) = THUMBS.lock().unwrap().get(&key) {
         if *t == mtime { return jpeg(img.clone()); }
     }
+    let dur = tokio::process::Command::new("ffmpeg").arg("-i").arg(&full) // без выхода: баннер в stderr и код 1
+        .output()
+        .await
+        .ok()
+        .and_then(|o| parse_duration(&String::from_utf8_lossy(&o.stderr)));
+    let pos = frame_pos(&key, dur).to_string();
     let st = tokio::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", "3", "-i"]).arg(&full)
+        .args(["-v", "error", "-ss", &pos, "-i"]).arg(&full)
         .args(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "mjpeg", "-q:v", "5", "-"])
         .stderr(std::process::Stdio::null())
         .output()
         .await;
-    // нет видеопотока (mp3), короче 3 с, недокачан — 404, плитка остаётся с иконкой
+    // нет видеопотока (mp3), пустой/битый файл — 404, плитка остаётся с иконкой
     let img = match st {
         Ok(o) if o.status.success() && o.stdout.len() > 100 => o.stdout,
         _ => return (StatusCode::NOT_FOUND, "no frame").into_response(),
@@ -2670,7 +2699,15 @@ struct PathReq {
     path: String,
 }
 
-async fn list_files(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Query(q): Query<PathReq>) -> Response {
+#[derive(Deserialize)]
+struct FilesReq {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,  // постраничность: без них — весь каталог, как раньше
+    dirs: Option<bool>,    // только каталоги — дереву «Каталог» файлы не нужны
+}
+
+async fn list_files(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Query(q): Query<FilesReq>) -> Response {
     let rel = match safe_rel(&q.path) {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
@@ -2699,7 +2736,12 @@ async fn list_files(State(app): State<App>, Extension(ctx): Extension<UserCtx>, 
         let (ad, bd) = (a["dir"].as_bool().unwrap_or(false), b["dir"].as_bool().unwrap_or(false));
         bd.cmp(&ad).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
-    Json(json!({ "path": rel.to_string_lossy(), "entries": entries })).into_response()
+    if q.dirs == Some(true) {
+        entries.retain(|e| e["dir"] == true);
+    }
+    let total = entries.len();
+    let entries: Vec<_> = entries.into_iter().skip(q.offset.unwrap_or(0)).take(q.limit.unwrap_or(usize::MAX)).collect();
+    Json(json!({ "path": rel.to_string_lossy(), "total": total, "entries": entries })).into_response()
 }
 
 async fn mkdir(State(app): State<App>, Extension(ctx): Extension<UserCtx>, Json(p): Json<PathReq>) -> Response {
@@ -2949,6 +2991,19 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_frame_position() {
+        let a = frame_pos("alice/clip.mp4", Some(100.0));
+        assert!((10.0..90.0).contains(&a), "внутри 10–90 % длительности: {a}");
+        assert_eq!(a, frame_pos("alice/clip.mp4", Some(100.0)), "детерминирован путём");
+        assert_ne!(a, frame_pos("alice/other.mp4", Some(100.0)), "другой файл — другой кадр");
+        assert_eq!(frame_pos("x", None), 3.0, "длительность неизвестна — как раньше");
+        assert_eq!(frame_pos("x", Some(0.5)), 0.0, "короче секунды — первый кадр");
+        assert_eq!(parse_duration("  Duration: 01:02:03.50, start: 0.000000, bitrate: 1234 kb/s"), Some(3723.5));
+        assert_eq!(parse_duration("  Duration: N/A, start: 1.4, bitrate: 2000 kb/s"), None);
+        assert_eq!(parse_duration("no such line"), None);
+    }
 
     #[test]
     fn ad_admin_group_helpers() {
