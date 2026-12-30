@@ -401,6 +401,36 @@ impl Auth {
         }
     }
 
+    // сессии переживают перезапуск (кнопка «Обновить», рестарт контейнера): строка settings k = sid:<sid>, v = login|admin|unix-конец
+    fn sid_save(&self, sid: &str, ctx: &UserCtx) {
+        let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() + SESSION_TTL.as_secs()).unwrap_or(0);
+        let _ = self.db.lock().unwrap().execute("INSERT OR REPLACE INTO settings(k, v) VALUES (?1, ?2)", (format!("sid:{sid}"), format!("{}|{}|{exp}", ctx.login, ctx.admin as u8)));
+    }
+
+    fn sid_del(&self, sid: &str) {
+        let _ = self.db.lock().unwrap().execute("DELETE FROM settings WHERE k = ?1", [format!("sid:{sid}")]);
+    }
+
+    // при старте: живые — в память, просроченные строки — удалить
+    fn sid_restore(&self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let rows: Vec<(String, String)> = {
+            let db = self.db.lock().unwrap();
+            let Ok(mut st) = db.prepare("SELECT k, v FROM settings WHERE k LIKE 'sid:%'") else { return };
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+        };
+        let mut ss = self.sessions.lock().unwrap();
+        for (k, v) in rows {
+            let mut p = v.rsplitn(3, '|'); // exp | admin | login (логин может содержать '|')
+            let (Some(exp), Some(admin), Some(login)) = (p.next().and_then(|x| x.parse::<u64>().ok()), p.next().map(|a| a == "1"), p.next()) else { continue };
+            if exp > now {
+                ss.insert(k[4..].to_string(), (UserCtx { login: login.to_string(), admin }, std::time::Instant::now()));
+            } else {
+                let _ = self.db.lock().unwrap().execute("DELETE FROM settings WHERE k = ?1", [&k]);
+            }
+        }
+    }
+
     fn is_local(&self) -> bool {
         self.mode == AuthMode::Local
     }
@@ -411,7 +441,9 @@ async fn auth_mw(State(app): State<App>, mut req: axum::extract::Request, next: 
     // без входа: страницы SPA (HTML без API бесполезен, логин-оверлей рисует клиент) и сам логин
     let p = req.uri().path();
     let spa = req.method() == axum::http::Method::GET && !p.starts_with("/api") && !p.starts_with("/dav");
-    if spa || (req.method() == axum::http::Method::POST && p == "/api/login") {
+    // /api/version — без входа: там только sha/время сборки (не секрет), а его опрашивает UI после «Обновить», когда процесс уже перезапустился и сессии в памяти погасли
+    let public = spa || (req.method() == axum::http::Method::GET && p == "/api/version");
+    if public || (req.method() == axum::http::Method::POST && p == "/api/login") {
         return next.run(req).await;
     }
     if let Some(sid) = req_sid(req.headers()) {
@@ -454,6 +486,7 @@ async fn login(State(app): State<App>, Json(req): Json<NewUser>) -> Response {
             // подрезаем просроченные, пока держим замок
             app.auth.sessions.lock().unwrap().retain(|_, (_, at)| at.elapsed() < SESSION_TTL);
             app.auth.sessions.lock().unwrap().insert(sid.clone(), (ctx.clone(), std::time::Instant::now()));
+            app.auth.sid_save(&sid, &ctx);
             (
                 StatusCode::OK,
                 [("Set-Cookie", format!("sid={sid}; Path=/; HttpOnly; Max-Age=604800; SameSite=Lax"))],
@@ -468,6 +501,7 @@ async fn login(State(app): State<App>, Json(req): Json<NewUser>) -> Response {
 async fn logout(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
     if let Some(sid) = req_sid(&headers) {
         app.auth.sessions.lock().unwrap().remove(&sid);
+        app.auth.sid_del(&sid);
     }
     (StatusCode::NO_CONTENT, [("Set-Cookie", "sid=; Path=/; HttpOnly; Max-Age=0")]).into_response()
 }
@@ -2959,6 +2993,7 @@ async fn main() {
     }
     let db = Arc::new(Mutex::new(conn));
     let auth = Arc::new(Auth { mode, users: Arc::new(Mutex::new(users)), db: db.clone(), cache: Arc::new(Mutex::new(HashMap::new())), sessions: Arc::new(Mutex::new(HashMap::new())) });
+    auth.sid_restore();
     let auth0 = auth.clone();
     let app = App {
         auth: auth0,

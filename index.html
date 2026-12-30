@@ -461,6 +461,14 @@ class HlsDownloader extends HTMLElement {
   // ---------- очередь Pornhub ----------
   // вход: сессия жива → приложение; нет → красивое окно логина (Basic остаётся для WebDAV-клиентов)
   async checkAuth() {
+    const done = sessionStorage.getItem('hls_upd_done');
+    this._updDone = !!done;
+    if (done) { // страница перезагрузилась после «Обновить» — сообщаем, чем закончилось; до проверки входа: после перезапуска сессии гаснут, а итог виден и поверх окна входа (z-index 150 > 60)
+      sessionStorage.removeItem('hls_upd_done');
+      this.ui.ugo2.hidden = true;
+      this.ui.upd.querySelector('.t').innerHTML = `✓ Обновление завершено<small>установлена сборка от ${new Date(+done * 1000).toLocaleString()}</small>`;
+      this.ui.upd.hidden = false;
+    }
     let me = null;
     try { const r = await fetch('/api/me'); if (r.ok) me = await r.json(); } catch {}
     if (!me) {
@@ -483,13 +491,7 @@ class HlsDownloader extends HTMLElement {
     // History API: адрес = рабочая область (/ph /files?dir=… /set /users), назад/вперёд работают
     window.addEventListener('popstate', () => this.route());
     this.route(true);
-    const done = sessionStorage.getItem('hls_upd_done');
-    if (done) { // страница перезагрузилась после «Обновить» — сообщаем, чем закончилось; авто-проверка не нужна (только что поставили последний релиз)
-      sessionStorage.removeItem('hls_upd_done');
-      this.ui.ugo2.hidden = true;
-      this.ui.upd.querySelector('.t').innerHTML = `✓ Обновление завершено<small>установлена сборка от ${new Date(+done * 1000).toLocaleString()}</small>`;
-      this.ui.upd.hidden = false;
-    } else if (me.admin && !sessionStorage.getItem('hls_upd')) { sessionStorage.setItem('hls_upd', '1'); this.updateCheck(false); } // проверка обновления — раз за заход
+    if (!this._updDone && me.admin && !sessionStorage.getItem('hls_upd')) { sessionStorage.setItem('hls_upd', '1'); this.updateCheck(false); } // проверка обновления — раз за заход (после установки — не нужна, только что поставили последний релиз)
   }
 
   // применяем текущий адрес без записи в историю
