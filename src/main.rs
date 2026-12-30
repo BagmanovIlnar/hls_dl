@@ -1668,13 +1668,15 @@ async fn download_direct(
     Ok(())
 }
 
-// RESOLUTION=WxH height of a #EXT-X-STREAM-INF line
+// RESOLUTION=WxH → «качество» = КОРОТКАЯ сторона: у вертикального видео 1080x1920 это 1080p (так его называет и сайт),
+// а высота 1920 браковала бы единственный вариант с «quality ≤1080p not found in master playlist»
 fn resolution_height(line: &str) -> Option<u64> {
     let i = line.find("RESOLUTION=")? + 11;
     let rest = &line[i..];
-    let x = rest.find('x')?;
+    let x = rest.find(['x', 'X'])?;
+    let w: u64 = rest[..x].parse().ok()?;
     let h: String = rest[x + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    h.parse().ok()
+    Some(w.min(h.parse().ok()?))
 }
 
 // текст МЕДИА-плейлиста: если перед нами мастер — доходим до лучшего варианта
@@ -3195,6 +3197,10 @@ mod tests {
         assert_eq!(pick_variant_q(master, None), Some("2160.m3u8"));
         let only_higher = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=3840x2160\na.m3u8\n";
         assert_eq!(pick_variant_q(only_higher, Some(1080)), None); // только выше — ошибка, не молчаливый даунлоад 4К
+        // вертикальное видео (viewkey=6919120d7481a): единственный вариант 1080x1920 — это 1080p, а не «выше 1080»
+        let portrait = "#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=3994480,RESOLUTION=1080x1920,FRAME-RATE=50.000,CODECS=\"avc1.64002a,mp4a.40.2\"\nindex-v1-a1.m3u8?h=1\n";
+        assert_eq!(pick_variant_q(portrait, Some(1080)), Some("index-v1-a1.m3u8?h=1"));
+        assert_eq!(pick_variant_q(portrait, Some(720)), None); // реального 720p там нет
     }
 
     #[test]
@@ -3269,6 +3275,8 @@ mod tests {
         );
         assert_eq!(extract_m3u8_urls(r#"{"videoUrl":"https:\\/\\/cdn.x\\/a.m3u8?h=1"}"#).remove(0).1, "https://cdn.x/a.m3u8?h=1");
         assert_eq!(resolution_height("#EXT-X-STREAM-INF:BANDWIDTH=4583486,RESOLUTION=1920x1080,FRAME-RATE=30.000"), Some(1080));
+        assert_eq!(resolution_height("#EXT-X-STREAM-INF:BANDWIDTH=3994480,RESOLUTION=1080x1920,FRAME-RATE=50.000"), Some(1080)); // портрет — короткая сторона
+        assert_eq!(resolution_height("#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=720X1280"), Some(720)); // и с большим X
         assert_eq!(resolution_height("#EXT-X-STREAM-INF:BANDWIDTH=100"), None);
         assert_eq!(top_bandwidth("#EXT-X-STREAM-INF:BANDWIDTH=100\n#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=1920x1080\na.ts\n"), 900);
     }
