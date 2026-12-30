@@ -2221,6 +2221,10 @@ async fn update_apply(State(app): State<App>, Extension(ctx): Extension<UserCtx>
     if let Err(r) = need_admin(&ctx) {
         return r;
     }
+    // релиз CI — только x86_64 (UPDATE_ASSET): на другой архитектуре кнопка поставила бы нерабочий бинарник
+    if !cfg!(target_arch = "x86_64") {
+        return (StatusCode::BAD_REQUEST, format!("самообновление только для x86_64, а здесь {} — обновите образ/бинарник вручную", std::env::consts::ARCH)).into_response();
+    }
     let j = match latest_release(&app.client, UPDATE_URL).await {
         Ok(j) => j,
         Err(r) => return r,
